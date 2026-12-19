@@ -116,7 +116,7 @@ export default {
       peer = new Uint8Array(await crypto.subtle.digest("SHA-256",bytes)).toHex();
     }
     const result = await stub.step(kind,page,key,peer);
-    if (result.alert) ctx.waitUntil(submit(env.AOF_API_KEY,ip,result.alert,"aof-js"));
+    if (result.alert) ctx.waitUntil(submit(env.AOF_API_KEY,ip,result.alert,"aof-js", fetch, env.PAGES));
     return response(result.status,result.data);
   }
 };

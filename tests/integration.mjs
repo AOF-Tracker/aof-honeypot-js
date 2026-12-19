@@ -61,7 +61,8 @@ try {
   assert.equal(post.method,"POST");
   assert.equal(post.url,"https://aoftracker.org/api/v1/reports");
   assert(post.auth==="Bearer "+key);
-  const {observed_at,...report}=post.body.reports[0];
+  const {observed_at,sensor_token,...report}=post.body.reports[0];
+  assert.match(sensor_token,/^[a-f0-9]{64}$/);
   assert(Number.isFinite(Date.parse(observed_at)));
   assert.deepEqual(report,{type:"ipv4",value:ip,confidence:70,framework:"AOF",tags:["hunt-only","behavioral","aof-js"]});
   console.log("Verified first-alert submission, privacy and replay suppression with intercepted fetch.");

@@ -28,7 +28,7 @@ export function reportFor(input, event, sensor) {
   };
 }
 
-export async function submit(key, ip, event, sensor, send = fetch) {
+export async function submit(key, ip, event, sensor, send = fetch, namespace) {
   if (!key || Date.now() < pausedUntil) return;
   const report = reportFor(ip, event, sensor);
   if (!report) return;
@@ -37,6 +37,12 @@ export async function submit(key, ip, event, sensor, send = fetch) {
     return;
   }
   try {
+    if (namespace) {
+      // Stable within one deployment and one IP. Never send the namespace ID.
+      const id = namespace.idFromName("aof-count:"+report.value).toString();
+      const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(id));
+      report.sensor_token = Array.from(new Uint8Array(bytes), b => b.toString(16).padStart(2,"0")).join("");
+    }
     const res = await send(endpoint, {
       method: "POST", redirect: "manual", signal: AbortSignal.timeout(5000),
       headers: {"Content-Type": "application/json", Authorization: "Bearer " + key},

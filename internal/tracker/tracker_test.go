@@ -34,6 +34,7 @@ func TestFilters(t *testing.T) {
 }
 
 func TestPosting(t *testing.T) {
+	t.Setenv("AOF_SENSOR_SECRET", "private-installation-test")
 	// Public resolver addresses below are only inputs to a fake transport.
 	key := "aof_" + strings.Repeat("b", 64)
 	s, err := New(key, "test")
@@ -54,7 +55,7 @@ func TestPosting(t *testing.T) {
 			t.Error("incorrect envelope")
 		} else {
 			row := payload.Reports[0]
-			if row.Type != "ipv4" || row.Value != "1.1.1.1" || row.Framework != "AOF" || row.Confidence != 70 || row.ObservedAt != "2026-01-01T00:00:00Z" || len(row.Tags) != 3 || strings.Contains(string(body), "private") {
+			if len(row.SensorToken) != 64 || row.Type != "ipv4" || row.Value != "1.1.1.1" || row.Framework != "AOF" || row.Confidence != 70 || row.ObservedAt != "2026-01-01T00:00:00Z" || len(row.Tags) != 3 || strings.Contains(string(body), "private") {
 				t.Error("unexpected report")
 			}
 		}

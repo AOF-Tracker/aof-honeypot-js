@@ -1,9 +1,11 @@
-// Package tracker submits minimal, review-only alerts from the server.
+// Package tracker submits minimal behavioral alerts from the server.
 package tracker
 
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -11,6 +13,7 @@ import (
 	"log"
 	"net/http"
 	"net/netip"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -48,12 +51,13 @@ func public(a netip.Addr) bool {
 }
 
 type Report struct {
-	Type       string   `json:"type"`
-	Value      string   `json:"value"`
-	Framework  string   `json:"framework"`
-	ObservedAt string   `json:"observed_at"`
-	Confidence int      `json:"confidence"`
-	Tags       []string `json:"tags"`
+	Type        string   `json:"type"`
+	Value       string   `json:"value"`
+	Framework   string   `json:"framework"`
+	ObservedAt  string   `json:"observed_at"`
+	Confidence  int      `json:"confidence"`
+	Tags        []string `json:"tags"`
+	SensorToken string   `json:"sensor_token,omitempty"`
 }
 
 func observation(addr netip.Addr, e site.Event, sensor string) (Report, bool) {
@@ -66,7 +70,7 @@ func observation(addr netip.Addr, e site.Event, sensor string) (Report, bool) {
 		kind = "ipv6"
 	}
 	// The client-supplied product label is unverified. Never use it as attribution.
-	return Report{kind, addr.String(), "AOF", time.Unix(e.Time, 0).UTC().Format(time.RFC3339), e.Score, []string{"hunt-only", "behavioral", sensor}}, true
+	return Report{kind, addr.String(), "AOF", time.Unix(e.Time, 0).UTC().Format(time.RFC3339), e.Score, []string{"hunt-only", "behavioral", sensor}, ""}, true
 }
 
 type Sender struct {
@@ -102,6 +106,11 @@ func (s *Sender) Observe(addr netip.Addr, e site.Event) {
 	report, ok := observation(addr, e, s.sensor)
 	if !ok {
 		return
+	}
+	if secret := os.Getenv("AOF_SENSOR_SECRET"); secret != "" {
+		mac := hmac.New(sha256.New, []byte(secret))
+		mac.Write([]byte(report.Value))
+		report.SensorToken = hex.EncodeToString(mac.Sum(nil))
 	}
 	select {
 	case s.pending <- report:
