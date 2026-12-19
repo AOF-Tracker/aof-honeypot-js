@@ -1,0 +1,17 @@
+/dist/
+/node_modules/
+.wrangler/
+.dev.vars*
+.env*
+*.log
+*.jsonl
+*.pem
+*.key
+*.sqlite*
+*.db
+*.tar.gz
+*.zip
+*.test
+/coverage*
+.DS_Store
+/worker/client.txt

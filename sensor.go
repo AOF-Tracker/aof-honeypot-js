@@ -1,0 +1,342 @@
+// Package sensor is an optional, same-origin, per-page experiment. Mount it
+// only on the reserved prefix. It never inspects the rest of the host site.
+package sensor
+
+import (
+	"container/list"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/sha512"
+	_ "embed"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"github.com/AOF-Tracker/aof-honeypot-js/internal/tracker"
+	"html/template"
+	"io"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/AOF-Tracker/aof-honeypot-js/internal/site"
+)
+
+const Prefix = "/_signals/"
+const limit = 4096
+
+//go:embed client.min.js
+var client []byte
+
+// Tag is stable and cacheable. The hash pins the exact script bytes.
+func Tag() template.HTML { return tag("") }
+
+func tag(view string) template.HTML {
+	digest := sha512.Sum384(client)
+	attr := ""
+	if view != "" {
+		attr = ` data-view="` + view + `"`
+	}
+	// Only fixed markup, a digest and locally generated hex are interpolated.
+	return template.HTML(fmt.Sprintf(`<script defer data-errors src="%sv1.js" integrity="sha384-%s" referrerpolicy="no-referrer"%s></script>`, Prefix, base64.StdEncoding.EncodeToString(digest[:]), attr))
+}
+
+type page struct {
+	linkPeer        [32]byte
+	started         int64
+	source, channel string
+	// Only currently usable capabilities are indexed. All are independent
+	// random values. The event ID is not a capability.
+	keys  []string
+	state site.State
+}
+type capability struct {
+	p      *page
+	used   bool
+	answer []byte
+}
+
+type Collector struct {
+	sender       *tracker.Sender
+	proxy        netip.Addr
+	origin, host string
+	now          func() int64
+	mu           sync.Mutex
+	pages        list.List
+	routes       map[string]*capability
+	logMu        sync.Mutex
+	events       *json.Encoder
+}
+
+func New(origin string, events io.Writer) (*Collector, error) {
+	u, err := url.Parse(origin)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" || u.User != nil || u.Host == "" || origin != u.Scheme+"://"+u.Host || events == nil {
+		return nil, errors.New("set a single public origin such as https://www.example.org without a trailing slash and provide an event writer")
+	}
+	return &Collector{origin: strings.ToLower(origin), host: strings.ToLower(u.Host), now: func() int64 { return time.Now().Unix() }, routes: make(map[string]*capability), events: json.NewEncoder(events)}, nil
+}
+
+// NewReporting configures server-side uploads. The caller owns the shutdown
+// function. Call it once after stopping the HTTP server.
+func NewReporting(origin string, events io.Writer, key, proxy string) (*Collector, func(), error) {
+	c, err := New(origin, events)
+	if err != nil {
+		return nil, nil, err
+	}
+	if proxy != "" {
+		ip, err := netip.ParseAddr(proxy)
+		if err != nil {
+			return nil, nil, errors.New("invalid AOF_PROXY_IP")
+		}
+		c.proxy = ip.Unmap()
+	}
+	c.sender, err = tracker.New(key, "aof-js")
+	if err != nil {
+		return nil, nil, err
+	}
+	return c, c.sender.Stop, nil
+}
+
+func (c *Collector) peer(r *http.Request) netip.Addr {
+	a, err := netip.ParseAddrPort(r.RemoteAddr)
+	if err != nil {
+		return netip.Addr{}
+	}
+	ip := a.Addr().Unmap()
+	if c.proxy.IsValid() && ip == c.proxy {
+		ip, _ = netip.ParseAddr(r.Header.Get("X-Real-IP"))
+	}
+	return ip.Unmap()
+}
+
+func random(n int) string {
+	b := make([]byte, n)
+	rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+func (c *Collector) prune(now int64, bound int) {
+	for c.pages.Len() > 0 {
+		front := c.pages.Front()
+		p := front.Value.(*page)
+		if c.pages.Len() <= bound && now >= p.started && now-p.started < site.Window {
+			break
+		}
+		c.pages.Remove(front)
+		for _, k := range p.keys {
+			delete(c.routes, k)
+		}
+	}
+}
+
+// Sweep releases expired entries on otherwise idle collectors. Expiry is
+// checked synchronously on every access, even without this maintenance call.
+func (c *Collector) Sweep() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.prune(c.now(), limit)
+}
+func (c *Collector) issue(now int64, channel string) *page {
+	c.prune(now, limit-1)
+	p := &page{source: random(12), started: now, channel: channel}
+	c.pages.PushBack(p)
+	return p
+}
+func (c *Collector) grant(p *page, kind string) string {
+	key := random(16)
+	path := kind + "/" + key
+	p.keys = append(p.keys, path)
+	c.routes[path] = &capability{p: p}
+	return key
+}
+
+// Markup is the optional server-rendered alternative to Tag. Generate once
+// per response and do not cache the finished HTML between visitors.
+func (c *Collector) Markup() template.HTML {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	p := c.issue(c.now(), "html")
+	view, link := c.grant(p, "view"), c.grant(p, "links")
+	return tag(view) + template.HTML(`<template><a referrerpolicy="no-referrer" href="`+Prefix+"links/"+link+`">Index</a></template>`)
+}
+
+type receipt struct {
+	Link     string `json:"link,omitempty"`
+	Activity string `json:"activity"`
+	Misses   string `json:"misses"`
+}
+
+type event struct {
+	site.Event
+	Scope   string `json:"scope"`
+	Channel string `json:"channel"`
+}
+
+func encode(v any) []byte { b, _ := json.Marshal(v); return b }
+
+// step is the only operation that advances state. Call with mu held. The
+// server selects the route, method, status and score from the issued path.
+func (c *Collector) step(path, kind string, now int64, peer netip.Addr) (int, []byte, *event) {
+	c.prune(now, limit)
+	var p *page
+	var cap *capability
+	var body []byte
+	var observed site.Observation
+	if kind == "open" {
+		p = c.issue(now, "script")
+	} else {
+		cap = c.routes[path]
+		if cap == nil {
+			return 404, nil, nil
+		}
+		p = cap.p
+		if cap.used {
+			if len(cap.answer) == 0 {
+				return 204, nil, nil
+			}
+			return 200, cap.answer, nil
+		}
+	}
+	switch kind {
+	case "open", "view":
+		r := receipt{Activity: c.grant(p, "activity"), Misses: c.grant(p, "misses")}
+		if kind == "open" {
+			r.Link = c.grant(p, "links")
+		}
+		body = encode(r)
+		observed = site.Observation{Method: "POST", Route: "view", Status: 200, Path: 1}
+	case "activity":
+		observed = site.Observation{Method: "POST", Route: "activity", Status: 204, Path: 2}
+	case "misses":
+		observed = site.Observation{Method: "POST", Route: "browser_misses", Status: 204, Path: 5}
+	case "links":
+		body = encode(map[string]string{"manifest": Prefix + "manifest/" + c.grant(p, "manifest")})
+		observed = site.Observation{Method: "GET", Route: "archive", Status: 200, Path: 3}
+	case "manifest":
+		body = []byte(`{"items":[]}`)
+		observed = site.Observation{Method: "GET", Route: "manifest", Status: 200, Path: 4}
+	default:
+		return 404, nil, nil
+	}
+	if cap != nil {
+		cap.used = true
+		cap.answer = body
+	}
+	observed.Time = now
+	e := p.state.Observe(observed)
+	e.Source = p.source
+	// A copied link may be followed from another network. Require both
+	// observations to agree before sending any address to the review queue.
+	if c.sender != nil && peer.IsValid() && (kind == "links" || kind == "manifest") {
+		digest := sha256.Sum256([]byte(p.source + "|" + peer.String()))
+		if kind == "links" {
+			p.linkPeer = digest
+		} else if digest == p.linkPeer {
+			c.sender.Observe(peer, e)
+		}
+	}
+	// A browser assertion is unverified. It can open a review on its own,
+	// but cannot increase another score or convert a review into an alert.
+	if kind == "misses" {
+		e.Reasons = append(e.Reasons, "unverified_browser_misses")
+		if e.Score < 30 {
+			e.Score = 30
+			e.Level = "review"
+			e.Escalated = p.state.Peak < 30
+			p.state.Peak = max(p.state.Peak, e.Score)
+		}
+	}
+	return observed.Status, body, &event{e, "page", p.channel}
+}
+
+func (c *Collector) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	h := w.Header()
+	h.Set("Cache-Control", "private, no-store")
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("Cross-Origin-Resource-Policy", "same-origin")
+	h.Set("Referrer-Policy", "no-referrer")
+	h.Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'; base-uri 'none'")
+	path, ok := strings.CutPrefix(r.URL.Path, Prefix)
+	if !ok || len(path) > 48 || r.URL.RawQuery != "" || r.URL.RawPath != "" {
+		w.WriteHeader(404)
+		return
+	}
+	from := r.Header.Get("Sec-Fetch-Site")
+	origin := r.Header.Get("Origin")
+	// A no-referrer same-origin POST may carry an opaque origin.
+	if !strings.EqualFold(r.Host, c.host) || (from != "" && from != "same-origin" && from != "none") ||
+		(origin != "" && !strings.EqualFold(origin, c.origin) && !(origin == "null" && from == "same-origin")) {
+		w.WriteHeader(403)
+		return
+	}
+	if r.ContentLength != 0 || len(r.TransferEncoding) != 0 {
+		w.WriteHeader(413)
+		return
+	}
+	if path == "v1.js" {
+		if r.Method != "GET" && r.Method != "HEAD" {
+			h.Set("Allow", "GET, HEAD")
+			w.WriteHeader(405)
+			return
+		}
+		h.Set("Content-Type", "text/javascript; charset=utf-8")
+		h.Set("Cache-Control", "private, no-cache")
+		w.WriteHeader(200)
+		if r.Method == "GET" {
+			w.Write(client)
+		}
+		return
+	}
+	kind, _, _ := strings.Cut(path, "/")
+	switch kind {
+	case "open", "view", "activity", "misses":
+		if kind == "open" && path != "open" {
+			w.WriteHeader(404)
+			return
+		}
+		if r.Method != "POST" {
+			h.Set("Allow", "POST")
+			w.WriteHeader(405)
+			return
+		}
+		if r.Header.Get("X-Page-Event") != "1" {
+			w.WriteHeader(403)
+			return
+		}
+	case "links", "manifest":
+		if r.Method != "GET" && r.Method != "HEAD" {
+			h.Set("Allow", "GET, HEAD")
+			w.WriteHeader(405)
+			return
+		}
+	default:
+		w.WriteHeader(404)
+		return
+	}
+	if r.Method == "HEAD" || strings.Contains(strings.ToLower(r.Header.Get("Sec-Purpose")+" "+r.Header.Get("Purpose")), "prefetch") {
+		w.WriteHeader(204)
+		return
+	}
+	c.mu.Lock()
+	status, body, e := c.step(path, kind, c.now(), c.peer(r))
+	c.mu.Unlock()
+	if e != nil {
+		site.Attribute(&e.Event, r.UserAgent())
+		c.logMu.Lock()
+		err := c.events.Encode(e)
+		c.logMu.Unlock()
+		if err != nil {
+			w.WriteHeader(503)
+			return
+		}
+	}
+	h.Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	if len(body) > 0 {
+		w.Write(body)
+	}
+}
