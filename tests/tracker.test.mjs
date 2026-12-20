@@ -47,3 +47,33 @@ test("hold verified bots and operator networks without trusting browser assertio
   assert(held(request,{AOF_EXCLUDE_CIDRS:"1.1.1.0/24"},"1.1.1.1"));
   assert(held(request,{AOF_EXCLUDE_CIDRS:"broken"},"1.1.1.1"));
 });
+
+test("Worker inventory is deployment-specific and independent of IP, order and API credentials",async()=>{
+  const {syncSites}=await import("../scripts/sites.mjs");
+  const snapshots=[];
+  const send=async(url,options)=>{
+    assert.equal(url,"https://aoftracker.org/api/v1/js-sites");
+    assert.equal(options.redirect,"error");
+    assert.equal(options.method,"POST");
+    assert.match(options.headers.Authorization,/^Bearer aof_[ab]{64}$/);
+    const payload=JSON.parse(options.body);
+    assert.deepEqual(Object.keys(payload).sort(),["collector_token","site_tokens"]);
+    for(const token of [payload.collector_token,...payload.site_tokens]) assert.match(token,/^[a-f0-9]{64}$/);
+    snapshots.push(payload);
+    return Response.json({sites:payload.site_tokens.length});
+  };
+  const config={key,send,name:"sensor-worker",secret:"fixture-secret"};
+  const first="https://shop.example",second="https://blog.example";
+  await syncSites({...config,origins:[first,second,first]});
+  await syncSites({...config,key:"aof_"+"b".repeat(64),origins:[second,"https://SHOP.example"]});
+  assert.deepEqual(snapshots[0],snapshots[1]);
+  assert.equal(snapshots[0].site_tokens.length,2);
+  await syncSites({...config,origins:[second]});
+  assert.equal(snapshots[2].collector_token,snapshots[0].collector_token);
+  assert.ok(snapshots[0].site_tokens.includes(snapshots[2].site_tokens[0]));
+  await syncSites({...config,name:"second-worker",origins:[second]});
+  assert.notEqual(snapshots[3].collector_token,snapshots[2].collector_token);
+  assert.deepEqual(snapshots[3].site_tokens,snapshots[2].site_tokens);
+  await assert.rejects(syncSites({...config,origins:[first+"/path"]}));
+  await assert.rejects(syncSites({...config,origins:[first],send:async()=>new Response(null,{status:401})}));
+});

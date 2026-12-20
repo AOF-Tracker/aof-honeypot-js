@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/AOF-Tracker/aof-honeypot-js/internal/tracker"
 )
@@ -25,7 +26,7 @@ func TestOriginList(t *testing.T) {
 			t.Errorf("accepted %v", origins)
 		}
 	}
-	for _, settings := range [][3]string{{"", "bad", ""}, {"bad", "", "secret"}, {"aof_" + strings.Repeat("e", 64), "", ""}} {
+	for _, settings := range [][3]string{{"", "bad", ""}, {"bad", "", "secret"}} {
 		if _, stop, err := NewSites([]string{origin, secondOrigin}, io.Discard, settings[0], settings[1], settings[2]); err == nil {
 			stop()
 			t.Error("invalid reporting settings")
@@ -213,5 +214,73 @@ func TestSharedReports(t *testing.T) {
 	next := collect([]string{secondOrigin, "https://SHOP.example", "https://third.example"}, "aof_"+strings.Repeat("b", 64), []string{origin})
 	if first[0].SensorToken != next[0].SensorToken {
 		t.Fatal("token changed on restart, reorder or key rotation")
+	}
+}
+
+func TestConfiguredSiteInventory(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{"HOME", "XDG_CONFIG_HOME", "AppData"} {
+		t.Setenv(name, dir)
+	}
+	original := http.DefaultTransport
+	defer func() { http.DefaultTransport = original }()
+	type snapshot struct {
+		Collector string   `json:"collector_token"`
+		Sites     []string `json:"site_tokens"`
+	}
+	syncSites := func(mode, key string, origins ...string) snapshot {
+		t.Helper()
+		t.Setenv("AOF_MODE", mode)
+		capture := &captureTransport{synced: make(chan struct{})}
+		http.DefaultTransport = capture
+		_, stop, err := NewSites(origins, io.Discard, key, "", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if mode == "live" && key != "" {
+			select {
+			case <-capture.synced:
+			case <-time.After(3 * time.Second):
+				stop()
+				t.Fatal("no startup sync")
+			}
+		}
+		stop()
+		if len(capture.bodies) != 0 {
+			t.Fatal("configuration generated an observation")
+		}
+		var result snapshot
+		if mode == "shadow" || key == "" {
+			if len(capture.inventories) != 0 {
+				t.Fatal("disabled collector sent inventory")
+			}
+			return result
+		}
+		if len(capture.inventories) != 1 {
+			t.Fatal("expected one inventory request")
+		}
+		raw := capture.inventories[0]
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.DisallowUnknownFields()
+		if dec.Decode(&result) != nil || len(result.Sites) != len(origins) || len(result.Collector) != 64 || bytes.Contains(raw, []byte("example")) || bytes.Contains(raw, []byte(key)) {
+			t.Fatal("unexpected public data in inventory")
+		}
+		for _, token := range result.Sites {
+			if len(token) != 64 || token == result.Collector {
+				t.Fatal("invalid site token")
+			}
+		}
+		return result
+	}
+	key := "aof_" + strings.Repeat("a", 64)
+	syncSites("shadow", key, origin, secondOrigin)
+	syncSites("live", "", origin, secondOrigin)
+	one := syncSites("live", key, origin)
+	two := syncSites("live", key, origin, secondOrigin)
+	again := syncSites("live", "aof_"+strings.Repeat("b", 64), secondOrigin, "https://SHOP.example")
+	if one.Collector != two.Collector || two.Collector != again.Collector || two.Sites[0] == two.Sites[1] ||
+		(one.Sites[0] != two.Sites[0] && one.Sites[0] != two.Sites[1]) ||
+		two.Sites[0] != again.Sites[0] || two.Sites[1] != again.Sites[1] {
+		t.Fatal("site identity changed with list order, size, restart or key rotation")
 	}
 }

@@ -8,21 +8,40 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"strings"
+	"sync"
 	"testing"
 )
 
-type captureTransport struct{ bodies [][]byte }
+type captureTransport struct {
+	mu          sync.Mutex
+	bodies      [][]byte
+	inventories [][]byte
+	synced      chan struct{}
+}
 
 func (c *captureTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	body, _ := io.ReadAll(r.Body)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if r.URL.String() == "https://aoftracker.org/api/v1/js-sites" {
+		if r.Method != "POST" || r.Header.Get("Content-Type") != "application/json" || !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer aof_") {
+			panic("invalid inventory request")
+		}
+		c.inventories = append(c.inventories, body)
+		if c.synced != nil {
+			close(c.synced)
+		}
+		return &http.Response{StatusCode: 200, Body: http.NoBody}, nil
+	}
 	if r.URL.String() != "https://aoftracker.org/api/v1/reports" {
 		panic("unexpected destination")
 	}
-	body, _ := io.ReadAll(r.Body)
 	c.bodies = append(c.bodies, body)
 	return &http.Response{StatusCode: 202, Body: http.NoBody}, nil
 }
 
 func TestAlertIntegration(t *testing.T) {
+	t.Setenv("AOF_SENSOR_SECRET", "fixture-private-secret")
 	capture := new(captureTransport)
 	original := http.DefaultTransport
 	http.DefaultTransport = capture

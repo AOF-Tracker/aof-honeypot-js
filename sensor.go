@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"html/template"
 	"io"
+	"log"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -122,7 +123,7 @@ type Sites struct {
 }
 
 // NewSites shares one event log, proxy and AOF Tracker queue across origins.
-// Multi-site uploads require a persistent, private installation secret.
+// Live collectors load a persistent private secret when none is supplied.
 // Call the returned function after stopping the HTTP server.
 func NewSites(origins []string, events io.Writer, key, proxy, secret string) (*Sites, func(), error) {
 	if len(origins) == 0 {
@@ -160,14 +161,29 @@ func startReporting(collectors []*Collector, key, proxy, secret string) (func(),
 			return nil, errors.New("invalid AOF_PROXY_IP")
 		}
 	}
-	if len(collectors) > 1 && key != "" && secret == "" {
-		return nil, errors.New("multi-site reporting needs a private sensor secret")
-	}
 	sender, err := tracker.New(key, "aof-js")
 	if err != nil {
 		return nil, err
 	}
+	// Preserve the original single-origin per-IP token behavior. The separate
+	// inventory key stays stable when adding a second site or rotating an API key.
+	inventorySecret := secret
+	if sender != nil && inventorySecret == "" {
+		inventorySecret, err = installationSecret()
+		if err != nil {
+			if len(collectors) > 1 {
+				sender.Stop()
+				return nil, fmt.Errorf("cannot load private multi-site secret, set AOF_SENSOR_SECRET or check the user config directory: %w", err)
+			}
+			log.Print("AOF site sync unavailable, set AOF_SENSOR_SECRET or check the user config directory")
+		}
+		if len(collectors) > 1 {
+			secret = inventorySecret
+		}
+	}
+	origins := make([]string, 0, len(collectors))
 	for _, c := range collectors {
+		origins = append(origins, c.origin)
 		c.proxy = ip.Unmap()
 		c.sender = sender
 		if sender == nil || secret == "" {
@@ -182,7 +198,8 @@ func startReporting(collectors []*Collector, key, proxy, secret string) (func(),
 			c.sensorKey = mac.Sum(nil)
 		}
 	}
-	return sender.Stop, nil
+	stopSync := sender.SyncSites(inventorySecret, origins)
+	return func() { stopSync(); sender.Stop() }, nil
 }
 
 func (s *Sites) ServeHTTP(w http.ResponseWriter, r *http.Request) {

@@ -90,14 +90,7 @@ func main() {
 		demo(mux, c)
 		sweep = c.Sweep
 	} else {
-		secret := os.Getenv("AOF_SENSOR_SECRET")
-		if len(origins) > 1 && key != "" && secret == "" {
-			secret, err = installationSecret()
-			if err != nil {
-				log.Fatal("cannot load private multi-site secret, set AOF_SENSOR_SECRET or check the user config directory: ", err)
-			}
-		}
-		sites, stop, err := sensor.NewSites(origins, os.Stdout, key, os.Getenv("AOF_PROXY_IP"), secret)
+		sites, stop, err := sensor.NewSites(origins, os.Stdout, key, os.Getenv("AOF_PROXY_IP"), os.Getenv("AOF_SENSOR_SECRET"))
 		if err != nil {
 			log.Fatal(err)
 		}

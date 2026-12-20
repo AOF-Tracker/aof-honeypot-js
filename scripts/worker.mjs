@@ -1,3 +1,4 @@
+import {syncSites} from "./sites.mjs";
 import ipaddr from "ipaddr.js";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -34,6 +35,7 @@ try {
       "--var","AOF_MODE:"+reportMode,
       ...(mode==="plan" ? ["--dry-run"] : Object.keys(secrets).length ? ["--secrets-file",file] : [])];
   const env = {...process.env,WRANGLER_SEND_METRICS:"false",WRANGLER_HIDE_BANNER:"true",CLOUDFLARE_LOAD_DEV_VARS_FROM_DOT_ENV:local?"true":"false"};
+  delete env.AOF_SENSOR_SECRET;
   delete env.AOF_SECRET;
   delete env.AOF_API_KEY;
   delete env.AOF_EXCLUDE_CIDRS;
@@ -41,6 +43,11 @@ try {
   const result = spawnSync("./node_modules/.bin/wrangler",args,{env,stdio:"inherit"});
   if (result.error) throw result.error;
   process.exitCode = result.status ?? 1;
+  if (mode==="deploy" && result.status===0 && reportMode==="live" && secrets.AOF_API_KEY) {
+    const {unstable_readConfig}=await import("wrangler");
+    const {name}=unstable_readConfig({config:"wrangler.toml"});
+    await syncSites({name,origins:["https://"+host],key:secrets.AOF_API_KEY});
+  }
 } finally {
   rmSync(temp,{recursive:true,force:true});
 }

@@ -85,7 +85,7 @@ For a service manager, use the compiled binary with a separate `-origin` flag fo
 
 Each site has its own page state and links. A link from one site returns 404 on the other. Unknown hosts and mismatched origins receive 403. All sites share one upload queue and API key. If one IP triggers alerts on two sites, AOF Tracker counts two sensors and one reporter. Repeated alerts from one site in a ten-minute UTC window update the same sighting.
 
-For multi-site reporting the service automatically creates a private `sensor.key` under `$XDG_CONFIG_HOME/aof-embed/` (by default `~/.config/aof-embed/` on Linux). Persist that file across restarts. On read-only hosts, supply a stable random `AOF_SENSOR_SECRET` from your secret store instead. The server derives separate per-site, per-IP tokens locally. Only the tokens and public report fields reach AOF Tracker. Reordering origins and rotating the API key preserve sensor identity. Replacing the sensor secret or switching between single-site and multi-site mode changes it.
+For live reporting the service automatically creates a private `sensor.key` under `$XDG_CONFIG_HOME/aof-embed/` (by default `~/.config/aof-embed/` on Linux). Persist that file across restarts. On read-only hosts, supply a stable random `AOF_SENSOR_SECRET` from your secret store instead. The server derives separate per-site, per-IP tokens locally. Only the tokens and public report fields reach AOF Tracker. Reordering origins and rotating the API key preserve sensor identity. Replacing the sensor secret or switching between single-site and multi-site mode changes it.
 
 ### Insert the tag
 
@@ -102,6 +102,16 @@ Run `cat dist/snippet.html` and paste the complete generated tag once before `</
 - Verify that the script loads with HTTP 200. A visible page produces a `view` event at score 0. The first trusted interaction can add `activity` at 0. Confirm the site still works when the collector is unreachable.
 - To roll back, remove the tag first. Then detach the Worker route or remove the Nginx location and stop the service.
 
+## Count sites on AOF Tracker
+
+The [About page](https://aoftracker.org/about) counts each registered JS embed site once, including sites with no alerts. A live Linux collector with an API key registers the complete origin list on startup. Restarting with the same list keeps the count stable. Restarting with a shorter list removes the omitted sites. Include only the sites this collector serves.
+
+The Cloudflare quickstart registers its configured site after a successful live deploy when you supply `AOF_API_KEY` to the deploy command. Keep the same Worker name and private configuration directory on redeploy. A deploy using only a previously stored Worker key cannot update the list from the local CLI.
+
+The configuration request to `POST /api/v1/js-sites` sends private collector and site tokens. It carries no hostnames, page paths, visitor IPs or alert tokens. It creates no indicators. The server stores the latest list for each collector until replaced. An empty list retires the sites. The count measures configured sites, independent of uptime. Shadow mode, demos, dry runs and collectors without a key skip automatic registration.
+
+Persist the private `aof-embed` configuration directory across upgrades and API key rotation. Linux uses `sensor.key` and the Cloudflare deployment tool uses `worker.key` under `$XDG_CONFIG_HOME/aof-embed/` (normally `~/.config/aof-embed/` on Linux). You can instead supply a stable random `AOF_SENSOR_SECRET`. Use a separate identity for each independent Linux collector sharing an account. Changing this secret creates a new identity.
+
 ## Report alerts to AOF Tracker
 
 [Register](https://aoftracker.org/#access) with the honeypot source type, verify your email and [request API approval](https://aoftracker.org/#keys). After approval, generate a key. Load `AOF_API_KEY` from your server's secret manager before starting or deploying. The account controls the source classification.
@@ -114,7 +124,7 @@ HTTP 202 confirms that AOF Tracker processed the batch. Valid reports publish im
 
 On Cloudflare, a private token derived from the Durable Object namespace and the observed IP lets AOF Tracker distinguish deployments. The token varies by IP. Public records show the sensor type and counts. They omit the token and deployment identity.
 
-For separate single-site Linux processes sharing an account, set a distinct random `AOF_SENSOR_SECRET` per installation. Generate it once with `openssl rand -hex 32` and keep it in the server’s secret store across restarts. The collector sends only a per-IP token. Without this setting the service counts one sensor per reporter and implementation for each IP.
+For separate single-site Linux processes sharing an account, set a distinct random `AOF_SENSOR_SECRET` per installation. Generate it once with `openssl rand -hex 32` and keep it in the server’s secret store across restarts. Alert submissions include a per-IP token when this is set. Without this setting the service counts one sensor per reporter and implementation for each IP.
 
 An authorized tester or a sophisticated scanner can reproduce this behavior. Verify the context in your own telemetry before taking action.
 
