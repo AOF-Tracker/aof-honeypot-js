@@ -1,4 +1,29 @@
 import ipaddr from "ipaddr.js";
+import registry from "../internal/site/crawlers.json" with { type: "json" };
+
+const networks = registry.prefixes.map(prefix => ipaddr.parseCIDR(prefix));
+export function isCrawler(value) {
+  if(!value || !ipaddr.isValid(value)) return false;
+  const ip=ipaddr.process(value);
+  return networks.some(([net,bits])=>net.kind()===ip.kind() && ip.match(net,bits));
+}
+
+// Operator-supplied monitor and test networks are server-only.
+export function held(request,env,addr) {
+  if (request.cf?.botManagement?.verifiedBot || request.headers.has("cf-worker") || !addr || isCrawler(addr)) return true;
+  if (!env.AOF_EXCLUDE_CIDRS) return false;
+  try {
+    const ip=ipaddr.process(addr);
+    return env.AOF_EXCLUDE_CIDRS.split(",").some(entry=>{
+      const [network,prefix]=ipaddr.parseCIDR(entry.trim());
+      return ip.kind()===network.kind() && ip.match(network,prefix);
+    });
+  } catch { return true; }
+}
+
+export function enabled(env){
+  return Boolean(env.AOF_API_KEY && (env.AOF_MODE===undefined || env.AOF_MODE==="live"));
+}
 
 const endpoint = "https://aoftracker.org/api/v1/reports";
 let pausedUntil = 0;
@@ -17,10 +42,9 @@ export function publicAddress(input) {
 
 // Never pass request headers, target details or unverified product claims through.
 export function reportFor(input, event, sensor) {
-  if (!event?.escalated || event.level !== "alert" ||
-      !Number.isInteger(event.score) || event.score < 60 || event.score > 100) return;
+  if (event?.qualified!==true || !event.escalated || event.level!=="alert" || event.score!==90) return;
   const value = publicAddress(input);
-  if (!value) return;
+  if (!value || isCrawler(value)) return;
   return {
     type: value.includes(":") ? "ipv6" : "ipv4", value, framework: "AOF",
     observed_at: new Date(event.time * 1000).toISOString(), confidence: event.score,

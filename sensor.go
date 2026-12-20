@@ -49,7 +49,7 @@ func tag(view string) template.HTML {
 }
 
 type page struct {
-	linkPeer        [32]byte
+	proof           *site.Proof
 	started         int64
 	source, channel string
 	// Only currently usable capabilities are indexed. All are independent
@@ -265,6 +265,7 @@ func (c *Collector) Markup() template.HTML {
 }
 
 type receipt struct {
+	Runtime  string `json:"runtime"`
 	Link     string `json:"link,omitempty"`
 	Activity string `json:"activity"`
 	Misses   string `json:"misses"`
@@ -278,9 +279,17 @@ type event struct {
 
 func encode(v any) []byte { b, _ := json.Marshal(v); return b }
 
+func pagePeer(p *page, peer netip.Addr) string {
+	if !peer.IsValid() {
+		return ""
+	}
+	digest := sha256.Sum256([]byte(p.source + "|" + peer.String()))
+	return hex.EncodeToString(digest[:])
+}
+
 // step is the only operation that advances state. Call with mu held. The
 // server selects the route, method, status and score from the issued path.
-func (c *Collector) step(path, kind string, now int64, peer netip.Addr) (int, []byte, *event) {
+func (c *Collector) step(path, kind string, now int64, peer netip.Addr, h http.Header) (int, []byte, *event) {
 	c.prune(now, limit)
 	var p *page
 	var cap *capability
@@ -294,16 +303,32 @@ func (c *Collector) step(path, kind string, now int64, peer netip.Addr) (int, []
 			return 404, nil, nil
 		}
 		p = cap.p
+		if p.proof != nil && kind != "activity" && kind != "misses" && kind != "view" && p.proof.Owner != pagePeer(p, peer) {
+			return 404, nil, nil
+		}
 		if cap.used {
+			if kind == "export" {
+				return 403, nil, nil
+			}
+			if kind == "preview" && h.Get("X-Catalog-Token") != p.proof.Token {
+				return 403, nil, nil
+			}
 			if len(cap.answer) == 0 {
 				return 204, nil, nil
 			}
 			return 200, cap.answer, nil
 		}
 	}
+	owner := pagePeer(p, peer)
+	if kind == "open" || kind == "view" {
+		if p.proof == nil {
+			p.proof = site.NewProof(owner, now)
+		}
+	}
+	presented, complete := false, false
 	switch kind {
 	case "open", "view":
-		r := receipt{Activity: c.grant(p, "activity"), Misses: c.grant(p, "misses")}
+		r := receipt{Runtime: Prefix + "runtime/" + c.grant(p, "runtime"), Activity: c.grant(p, "activity"), Misses: c.grant(p, "misses")}
 		if kind == "open" {
 			r.Link = c.grant(p, "links")
 		}
@@ -317,8 +342,27 @@ func (c *Collector) step(path, kind string, now int64, peer netip.Addr) (int, []
 		body = encode(map[string]string{"manifest": Prefix + "manifest/" + c.grant(p, "manifest")})
 		observed = site.Observation{Method: "GET", Route: "archive", Status: 200, Path: 3}
 	case "manifest":
-		body = []byte(`{"items":[]}`)
+		body = encode(map[string]any{"items": []string{}})
+		if p.proof != nil {
+			body = encode(map[string]any{"items": []string{}, "record": p.proof.Discover(now)})
+		}
 		observed = site.Observation{Method: "GET", Route: "manifest", Status: 200, Path: 4}
+	case "runtime":
+		body = []byte(p.proof.Script(Prefix + "preview/" + c.grant(p, "preview")))
+		observed = site.Observation{Method: "GET", Route: "runtime", Status: 200, Path: 6}
+	case "preview":
+		if !p.proof.Present(owner, h.Get("X-Catalog-Token"), now) {
+			return 403, nil, nil
+		}
+		presented = true
+		body = encode(site.Preview(Prefix + "export/" + c.grant(p, "export")))
+		observed = site.Observation{Method: "POST", Route: "preview", Status: 200, Path: 7}
+	case "export":
+		complete = p.proof.Complete(owner, h.Get("X-Catalog-Token"), h.Get("X-Record-ID"), now)
+		if !complete {
+			return 403, nil, nil
+		}
+		observed = site.Observation{Method: "POST", Route: "export", Status: 403, Path: 8}
 	default:
 		return 404, nil, nil
 	}
@@ -329,15 +373,14 @@ func (c *Collector) step(path, kind string, now int64, peer netip.Addr) (int, []
 	observed.Time = now
 	e := p.state.Observe(observed)
 	e.Source = p.source
-	// A copied link may be followed from another network. Require both
-	// observations to agree before submitting an alert.
-	if c.sender != nil && peer.IsValid() && (kind == "links" || kind == "manifest") {
-		digest := sha256.Sum256([]byte(p.source + "|" + peer.String()))
-		if kind == "links" {
-			p.linkPeer = digest
-		} else if digest == p.linkPeer {
-			c.sender.Observe(peer, e, c.sensorKey)
-		}
+	if p.proof != nil {
+		e.Decision(presented, complete, complete && (site.Crawler(peer) || c.sender.Suppressed(peer)))
+		e.LocalOnly = e.Qualified && c.sender == nil
+		p.proof.Note(kind, now, h.Get("User-Agent"))
+		e.Behavior = p.proof.Fingerprint()
+	}
+	if e.Qualified {
+		c.sender.Observe(peer, e, c.sensorKey)
 	}
 	// A browser assertion is unverified. It can open a review on its own,
 	// but cannot increase another score or convert a review into an alert.
@@ -408,7 +451,17 @@ func (c *Collector) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(403)
 			return
 		}
-	case "links", "manifest":
+	case "preview", "export":
+		if r.Method != "POST" {
+			h.Set("Allow", "POST")
+			w.WriteHeader(405)
+			return
+		}
+		if len(r.Header.Values("X-Catalog-Token")) != 1 || len(r.Header.Values("X-Record-ID")) > 1 {
+			w.WriteHeader(403)
+			return
+		}
+	case "links", "manifest", "runtime":
 		if r.Method != "GET" && r.Method != "HEAD" {
 			h.Set("Allow", "GET, HEAD")
 			w.WriteHeader(405)
@@ -423,7 +476,7 @@ func (c *Collector) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	c.mu.Lock()
-	status, body, e := c.step(path, kind, c.now(), c.peer(r))
+	status, body, e := c.step(path, kind, c.now(), c.peer(r), r.Header)
 	c.mu.Unlock()
 	if e != nil {
 		site.Attribute(&e.Event, r.UserAgent())
@@ -435,7 +488,11 @@ func (c *Collector) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	h.Set("Content-Type", "application/json")
+	if kind == "runtime" {
+		h.Set("Content-Type", "text/javascript; charset=utf-8")
+	} else {
+		h.Set("Content-Type", "application/json")
+	}
 	w.WriteHeader(status)
 	if len(body) > 0 {
 		w.Write(body)

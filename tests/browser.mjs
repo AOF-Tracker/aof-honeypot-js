@@ -93,7 +93,7 @@ try {
   const {manifest}=await first.json();
   assert.match(manifest,/^\/_signals\/manifest\/[a-f0-9]{32}$/);
   await (await fetch(url+manifest)).text();
-  assert.deepEqual(events().slice(-2).map(e=>e.level),["review","alert"]);
+  assert.deepEqual(events().slice(-2).map(e=>e.level),["review","review"]);
   await page.goto(url+"/server",{waitUntil:"networkidle"});
   assert.equal(await page.locator("template").count(),1);
   assert.equal(events().at(-1).channel,"html");

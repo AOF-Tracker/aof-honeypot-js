@@ -13,6 +13,7 @@ import (
 	"log"
 	"net/http"
 	"net/netip"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -61,7 +62,7 @@ type Report struct {
 
 func observation(addr netip.Addr, e site.Event, sensor string) (Report, bool) {
 	addr = addr.Unmap()
-	if !e.Escalated || e.Level != "alert" || e.Score < 60 || e.Score > 100 || !public(addr) {
+	if !e.Qualified || !e.Escalated || e.Level != "alert" || e.Score != 90 || !public(addr) || site.Crawler(addr) {
 		return Report{}, false
 	}
 	kind := "ipv4"
@@ -73,6 +74,7 @@ func observation(addr netip.Addr, e site.Event, sensor string) (Report, bool) {
 }
 
 type Sender struct {
+	exclude     []netip.Prefix
 	key, sensor string
 	client      *http.Client
 	pending     chan Report
@@ -82,8 +84,11 @@ type Sender struct {
 
 // New returns a disabled (nil) sender when no key is configured.
 func New(key, sensor string) (*Sender, error) {
-	if key == "" {
+	if key == "" || os.Getenv("AOF_MODE") == "shadow" {
 		return nil, nil
+	}
+	if mode := os.Getenv("AOF_MODE"); mode != "" && mode != "live" {
+		return nil, errors.New("AOF_MODE must be live or shadow")
 	}
 	if !strings.HasPrefix(key, "aof_") || len(key) != 68 {
 		return nil, errors.New("invalid AOF_API_KEY format")
@@ -91,15 +96,37 @@ func New(key, sensor string) (*Sender, error) {
 	if _, err := hex.DecodeString(key[4:]); err != nil {
 		return nil, errors.New("invalid AOF_API_KEY format")
 	}
+	var exclusions []netip.Prefix
+	if raw := os.Getenv("AOF_EXCLUDE_CIDRS"); raw != "" {
+		for _, part := range strings.Split(raw, ",") {
+			network, err := netip.ParsePrefix(strings.TrimSpace(part))
+			if err != nil {
+				return nil, errors.New("invalid AOF_EXCLUDE_CIDRS")
+			}
+			exclusions = append(exclusions, network)
+		}
+	}
 	ctx, cancel := context.WithCancel(context.Background())
-	s := &Sender{key: key, sensor: sensor, client: &http.Client{Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, pending: make(chan Report, 128), done: make(chan struct{}), cancel: cancel}
+	s := &Sender{exclude: exclusions, key: key, sensor: sensor, client: &http.Client{Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, pending: make(chan Report, 128), done: make(chan struct{}), cancel: cancel}
 	go s.loop(ctx)
 	return s, nil
 }
 
+// Suppressed is checked before queuing even if the detector is embedded.
+func (s *Sender) Suppressed(ip netip.Addr) bool {
+	if s != nil {
+		for _, p := range s.exclude {
+			if p.Contains(ip.Unmap()) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // Observe never blocks the HTTP handler on AOF Tracker.
 func (s *Sender) Observe(addr netip.Addr, e site.Event, sensorKey []byte) {
-	if s == nil {
+	if s == nil || s.Suppressed(addr) {
 		return
 	}
 	report, ok := observation(addr, e, s.sensor)

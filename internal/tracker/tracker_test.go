@@ -55,14 +55,14 @@ func TestPosting(t *testing.T) {
 			t.Error("incorrect envelope")
 		} else {
 			row := payload.Reports[0]
-			if len(row.SensorToken) != 64 || row.Type != "ipv4" || row.Value != "1.1.1.1" || row.Framework != "AOF" || row.Confidence != 70 || row.ObservedAt != "2026-01-01T00:00:00Z" || len(row.Tags) != 3 || strings.Contains(string(body), "private") {
+			if len(row.SensorToken) != 64 || row.Type != "ipv4" || row.Value != "1.1.1.1" || row.Framework != "AOF" || row.Confidence != 90 || row.ObservedAt != "2026-01-01T00:00:00Z" || len(row.Tags) != 3 || strings.Contains(string(body), "private") {
 				t.Error("unexpected report")
 			}
 		}
 		return &http.Response{StatusCode: 202, Body: io.NopCloser(strings.NewReader("{}"))}, nil
 	})
 	ip := netip.MustParseAddr("::ffff:1.1.1.1")
-	e := site.Event{Level: "alert", Escalated: true, Score: 70, Time: 1767225600, Source: "private", Claim: "private", Reasons: []string{"private"}}
+	e := site.Event{Level: "alert", Escalated: true, Qualified: true, Score: 90, Time: 1767225600, Source: "private", Claim: "private", Reasons: []string{"private"}}
 	s.Observe(ip, site.Event{Level: "alert", Score: 70}, secret)
 	s.Observe(ip, site.Event{Level: "review", Escalated: true, Score: 35}, secret)
 	s.Observe(netip.MustParseAddr("127.0.0.1"), e, secret)
@@ -93,5 +93,26 @@ func TestRedirectAndRateLimit(t *testing.T) {
 	}
 	if s.post(t.Context(), nil) != 25*time.Second {
 		t.Fatal("ignored retry-after")
+	}
+}
+
+func TestReportingSafeguards(t *testing.T) {
+	key := "aof_" + strings.Repeat("a", 64)
+	t.Setenv("AOF_MODE", "shadow")
+	if s, err := New(key, "test"); err != nil || s != nil {
+		t.Fatal("shadow mode created a sender")
+	}
+	t.Setenv("AOF_MODE", "live")
+	t.Setenv("AOF_EXCLUDE_CIDRS", "1.1.1.0/24, 2606:4700::/32")
+	s, err := New(key, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Stop()
+	if !s.Suppressed(netip.MustParseAddr("1.1.1.1")) || !s.Suppressed(netip.MustParseAddr("2606:4700::1")) || s.Suppressed(netip.MustParseAddr("8.8.8.8")) {
+		t.Fatal("exclusion mismatch")
+	}
+	if _, ok := observation(netip.MustParseAddr("1.1.1.1"), site.Event{Level: "alert", Score: 90, Escalated: true, Claim: "artex", Behavior: "v1/fixture"}, "test"); ok {
+		t.Fatal("attribution cannot qualify")
 	}
 }

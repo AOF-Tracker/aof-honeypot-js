@@ -69,24 +69,7 @@ func TestAlertIntegration(t *testing.T) {
 		send("GET", link.Manifest, scenario.peer, scenario.second)
 	}
 	stop()
-	if len(capture.bodies) != 1 {
-		t.Fatalf("got %d submissions, want one", len(capture.bodies))
-	}
-	var payload struct {
-		Reports []struct {
-			Type, Value, Framework string
-			Confidence             int
-			Tags                   []string
-		}
-	}
-	if err := json.Unmarshal(capture.bodies[0], &payload); err != nil || len(payload.Reports) != 1 {
-		t.Fatal("bad report")
-	}
-	r := payload.Reports[0]
-	if r.Value != "1.1.1.1" || r.Type != "ipv4" || r.Framework != "AOF" || r.Confidence < 60 || r.Tags[2] != "aof-js" {
-		t.Fatal("incorrect source or attribution")
-	}
-	if strings.Contains(logs.String(), "1.1.1.1") || bytes.Contains(capture.bodies[0], []byte("private")) {
-		t.Fatal("private data in output")
+	if len(capture.bodies) != 0 || strings.Contains(logs.String(), "1.1.1.1") {
+		t.Fatal("simple traversal should remain private")
 	}
 }

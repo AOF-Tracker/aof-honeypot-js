@@ -88,16 +88,16 @@ func TestScopedFlow(t *testing.T) {
 	if manifest != follow() {
 		t.Fatal("replay changed reference")
 	}
-	if w := z.send("GET", manifest); w.Code != 200 || w.Body.String() != `{"items":[]}` {
+	if w := z.send("GET", manifest); w.Code != 200 || !strings.Contains(w.Body.String(), `"record"`) {
 		t.Fatal("manifest")
 	}
 	z.send("GET", manifest)
 	z.send("POST", Prefix+"activity/"+other.Activity)
 	es := z.events(t)
-	if len(es) != 5 || es[0].Score != 0 || es[2].Score != 35 || es[3].Score != 70 || es[4].Score != 0 {
+	if len(es) != 5 || es[0].Score != 0 || es[2].Score != 35 || es[3].Score != 55 || es[4].Score != 0 {
 		t.Fatal(es)
 	}
-	if es[0].Source != es[3].Source || es[3].Source == es[4].Source || !es[2].Escalated || !es[3].Escalated {
+	if es[0].Source != es[3].Source || es[3].Source == es[4].Source || !es[2].Escalated || es[3].Escalated || es[3].Qualified {
 		t.Fatal("incorrect grouping")
 	}
 	for _, word := range []string{"private", origin, r.Link, manifest, other.Activity} {

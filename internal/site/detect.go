@@ -21,6 +21,9 @@ type Observation struct {
 }
 
 type Event struct {
+	LocalOnly bool     `json:"local_only,omitempty"`
+	Behavior  string   `json:"behavior,omitempty"`
+	Qualified bool     `json:"qualified,omitempty"`
 	Time      int64    `json:"time"`
 	Source    string   `json:"source"`
 	Site      int      `json:"site"`
@@ -51,7 +54,7 @@ func Method(m string) string {
 }
 
 func level(score int) string {
-	if score >= 60 {
+	if score >= 90 {
 		return "alert"
 	}
 	if score >= 30 {
@@ -150,7 +153,8 @@ func (s *State) Observe(o Observation) Event {
 	if burst >= 12 {
 		add(15, "request_burst")
 	}
-	e.Score = min(100, e.Score)
+	// Passive traffic can trigger local review only.
+	e.Score = min(55, e.Score)
 	e.Level = level(e.Score)
 	e.Escalated = level(s.Peak) != e.Level && e.Score > s.Peak
 	s.Peak = max(e.Score, s.Peak)

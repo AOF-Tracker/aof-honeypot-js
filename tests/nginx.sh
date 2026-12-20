@@ -51,7 +51,9 @@ try{
   const other=sites.find(site=>site!==url);
   const p=await b.newPage();
   p.setDefaultTimeout(5000);
+  const opened=p.waitForResponse(r=>r.url().endsWith("/_signals/open"));
   await p.goto(url,{waitUntil:"networkidle"});
+  const {runtime}=await (await opened).json();
   assert.equal(await p.locator("template").count(),1);
   const ack=p.waitForResponse(r=>r.url().includes("/_signals/activity/"));
   await p.locator("summary").click();
@@ -65,7 +67,21 @@ try{
    assert.equal(r.status,200);
    return r.json();
   };
-  assert.deepEqual(await get((await get(path)).manifest),{items:[]});
+  const {record}=await get((await get(path)).manifest);
+  assert.match(record,/^[a-f0-9]{32}$/);
+  assert.match(runtime,/^\/_signals\/runtime\/[a-f0-9]{32}$/);
+  const code=await (await fetch(url+runtime)).text();
+  const token=code.match(/const t="([\w.-]+)"/)[1];
+  const preview=code.match(/fetch\("(\/_signals\/preview\/[a-f0-9]{32})"/)[1];
+  const headers={"X-Catalog-Token":token};
+  const r=await fetch(url+preview,{method:"POST",headers});
+  assert.equal(r.status,200);
+  const next=await r.json();
+  assert.match(next.export,/^\/_signals\/export\/[a-f0-9]{32}$/);
+  for(let i=0;i<2;i++){
+    const attempt=await fetch(url+next.export,{method:"POST",headers:{...headers,"X-Record-ID":record}});
+    assert.equal(attempt.status,403);
+  }
   assert.equal((await fetch(url+"/_signals/open",{
     method:"POST",headers:{"X-Page-Event":"1",Origin:other}
   })).status,403);
@@ -77,6 +93,8 @@ docker logs "$collector" 2>/dev/null | node --input-type=module -e '
 import assert from "node:assert/strict";
 import fs from "node:fs";
 const events=fs.readFileSync(0,"utf8").trim().split("\n").map(s=>JSON.parse(s));
-const flow=["observe","observe","review","alert"];
+const flow=["observe","observe","review","review","review","review","alert"];
+assert.equal(events.filter(e=>e.qualified && e.local_only).length,2);
+assert(!JSON.stringify(events).includes("eyJ"));
 assert.deepEqual(events.map(e=>e.level),[...flow,...flow]);
-console.log("Two Nginx origins shared one Linux collector. Browser, isolation and link tests passed.");'
+console.log("Two Nginx origins shared one Linux collector. Browser, isolation and shadow credential tests passed.");'

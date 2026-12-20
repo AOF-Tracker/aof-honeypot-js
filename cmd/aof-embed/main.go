@@ -74,6 +74,9 @@ func main() {
 	mux := http.NewServeMux()
 	var sweep func()
 	key := os.Getenv("AOF_API_KEY")
+	if os.Getenv("AOF_MODE") == "shadow" {
+		key = ""
+	}
 	if *example {
 		if !ln.Addr().(*net.TCPAddr).IP.IsLoopback() || len(origins) != 0 {
 			log.Fatal("demo needs a loopback listener and no origin override")

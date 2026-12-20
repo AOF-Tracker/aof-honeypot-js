@@ -15,8 +15,10 @@ func Attribute(e *Event, userAgent string) {
 			e.Claim = "strix"
 		case "pentagi":
 			e.Claim = "pentagi"
-		case "artex", "artex-pro":
+		case "artex", "artex-pro", "artex-enrich":
 			e.Claim = "artex"
+		case "sapper", "redamon", "cairn", "norma":
+			e.Claim = product
 		}
 		if e.Claim != "" {
 			return

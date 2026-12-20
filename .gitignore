@@ -15,3 +15,5 @@
 /coverage*
 .DS_Store
 /worker/client.txt
+__pycache__/
+*.pyc

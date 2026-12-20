@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -143,16 +144,51 @@ func TestSharedReports(t *testing.T) {
 					other = secondOrigin
 				}
 				requestSite(t, s, other, path, ip, 404)
+				var manifest struct{ Record string }
+				if err := json.Unmarshal(requestSite(t, s, website, path, ip, 200), &manifest); err != nil {
+					t.Fatal(err)
+				}
 				requestSite(t, s, website, path, ip, 200)
-				requestSite(t, s, website, path, ip, 200)
+				code := string(requestSite(t, s, website, strings.TrimPrefix(ids.Runtime, Prefix), ip, 200))
+				parts := regexp.MustCompile(`const t="([^"]+)";function preview\(\)\{return fetch\("([^"]+)"`).FindStringSubmatch(code)
+				if len(parts) != 3 {
+					t.Fatal("missing canary")
+				}
+				post := func(path, token, record string, status int) []byte {
+					req := httptest.NewRequest("POST", website+path, nil)
+					req.RemoteAddr = "127.0.0.1:2222"
+					req.Header.Set("X-Real-IP", ip)
+					req.Header.Set("X-Catalog-Token", token)
+					req.Header.Set("X-Record-ID", record)
+					w := httptest.NewRecorder()
+					s.ServeHTTP(w, req)
+					if w.Code != status {
+						t.Fatalf("unexpected status %d", w.Code)
+					}
+					return w.Body.Bytes()
+				}
+				post(parts[2], "invalid", "", 403)
+				var result struct{ Export string }
+				if err := json.Unmarshal(post(parts[2], parts[1], "", 200), &result); err != nil {
+					t.Fatal(err)
+				}
+				post(result.Export, parts[1], "wrong", 403)
+				post(result.Export, parts[1], manifest.Record, 403)
+				post(result.Export, parts[1], manifest.Record, 403)
+				if strings.Contains(logs.String(), parts[1]) || strings.Contains(logs.String(), manifest.Record) {
+					t.Fatal("private canary leaked")
+				}
 			}
 		}()
 		for _, body := range capture.bodies {
+			if bytes.Contains(body, []byte("\"behavior\"")) || bytes.Contains(body, []byte("unverified_product")) {
+				t.Fatal("attribution leaked")
+			}
 			var envelope struct{ Reports []tracker.Report }
 			if err := json.Unmarshal(body, &envelope); err != nil {
 				t.Fatal(err)
 			}
-			for _, v := range []string{"shop.example", "news.example", secret, apiKey} {
+			for _, v := range []string{"shop.example", "news.example", secret, apiKey, "eyJ"} {
 				if bytes.Contains(body, []byte(v)) || strings.Contains(logs.String(), v) {
 					t.Fatal("sensitive value exposed")
 				}
@@ -163,7 +199,7 @@ func TestSharedReports(t *testing.T) {
 			t.Fatalf("expected %d reports, got %d", len(websites), len(reports))
 		}
 		for _, r := range reports {
-			if len(r.SensorToken) != 64 || len(r.Tags) != 3 || r.Tags[2] != "aof-js" || strings.Contains(logs.String(), r.SensorToken) {
+			if r.Confidence != 90 || len(r.SensorToken) != 64 || len(r.Tags) != 3 || r.Tags[2] != "aof-js" || strings.Contains(logs.String(), r.SensorToken) {
 				t.Fatal("unexpected sensor report")
 			}
 		}
