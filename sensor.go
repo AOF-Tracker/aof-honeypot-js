@@ -4,6 +4,7 @@ package sensor
 
 import (
 	"container/list"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/sha512"
@@ -13,17 +14,19 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/AOF-Tracker/aof-honeypot-js/internal/tracker"
 	"html/template"
 	"io"
 	"net/http"
 	"net/netip"
 	"net/url"
+	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/AOF-Tracker/aof-honeypot-js/internal/site"
+	"github.com/AOF-Tracker/aof-honeypot-js/internal/tracker"
 )
 
 const Prefix = "/_signals/"
@@ -60,7 +63,13 @@ type capability struct {
 	answer []byte
 }
 
+type eventLog struct {
+	sync.Mutex
+	*json.Encoder
+}
+
 type Collector struct {
+	sensorKey    []byte
 	sender       *tracker.Sender
 	proxy        netip.Addr
 	origin, host string
@@ -68,16 +77,28 @@ type Collector struct {
 	mu           sync.Mutex
 	pages        list.List
 	routes       map[string]*capability
-	logMu        sync.Mutex
-	events       *json.Encoder
+	events       *eventLog
 }
 
 func New(origin string, events io.Writer) (*Collector, error) {
 	u, err := url.Parse(origin)
-	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" || u.User != nil || u.Host == "" || origin != u.Scheme+"://"+u.Host || events == nil {
-		return nil, errors.New("set a single public origin such as https://www.example.org without a trailing slash and provide an event writer")
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") ||
+		u.Hostname() == "" || u.User != nil || strings.ContainsAny(u.Host, "*,%") ||
+		strings.HasSuffix(u.Host, ":") || origin != u.Scheme+"://"+u.Host || events == nil {
+		return nil, errors.New("set each public origin such as https://www.example.org without a trailing slash and provide an event writer")
 	}
-	return &Collector{origin: strings.ToLower(origin), host: strings.ToLower(u.Host), now: func() int64 { return time.Now().Unix() }, routes: make(map[string]*capability), events: json.NewEncoder(events)}, nil
+	if port := u.Port(); port != "" {
+		n, err := strconv.ParseUint(port, 10, 16)
+		if err != nil || n == 0 {
+			return nil, errors.New("invalid public origin port")
+		}
+	}
+	return &Collector{
+		origin: strings.ToLower(origin), host: strings.ToLower(u.Host),
+		now:    func() int64 { return time.Now().Unix() },
+		routes: make(map[string]*capability),
+		events: &eventLog{Encoder: json.NewEncoder(events)},
+	}, nil
 }
 
 // NewReporting configures server-side uploads. The caller owns the shutdown
@@ -87,18 +108,97 @@ func NewReporting(origin string, events io.Writer, key, proxy string) (*Collecto
 	if err != nil {
 		return nil, nil, err
 	}
-	if proxy != "" {
-		ip, err := netip.ParseAddr(proxy)
-		if err != nil {
-			return nil, nil, errors.New("invalid AOF_PROXY_IP")
-		}
-		c.proxy = ip.Unmap()
-	}
-	c.sender, err = tracker.New(key, "aof-js")
+	stop, err := startReporting([]*Collector{c}, key, proxy, os.Getenv("AOF_SENSOR_SECRET"))
 	if err != nil {
 		return nil, nil, err
 	}
-	return c, c.sender.Stop, nil
+	return c, stop, nil
+}
+
+// Sites routes the reserved prefix to an exact, preconfigured Host. The map is
+// immutable after startup. Each origin owns its page state and capacity.
+type Sites struct {
+	byHost map[string]*Collector
+}
+
+// NewSites shares one event log, proxy and AOF Tracker queue across origins.
+// Multi-site uploads require a persistent, private installation secret.
+// Call the returned function after stopping the HTTP server.
+func NewSites(origins []string, events io.Writer, key, proxy, secret string) (*Sites, func(), error) {
+	if len(origins) == 0 {
+		return nil, nil, errors.New("set at least one -origin")
+	}
+	group := &Sites{byHost: make(map[string]*Collector, len(origins))}
+	collectors := make([]*Collector, 0, len(origins))
+	for _, origin := range origins {
+		c, err := New(origin, events)
+		if err != nil {
+			return nil, nil, err
+		}
+		if group.byHost[c.host] != nil {
+			return nil, nil, errors.New("each -origin needs a distinct host and port")
+		}
+		if len(collectors) > 0 {
+			c.events = collectors[0].events
+		}
+		group.byHost[c.host] = c
+		collectors = append(collectors, c)
+	}
+	stop, err := startReporting(collectors, key, proxy, secret)
+	if err != nil {
+		return nil, nil, err
+	}
+	return group, stop, nil
+}
+
+func startReporting(collectors []*Collector, key, proxy, secret string) (func(), error) {
+	var ip netip.Addr
+	if proxy != "" {
+		var err error
+		ip, err = netip.ParseAddr(proxy)
+		if err != nil {
+			return nil, errors.New("invalid AOF_PROXY_IP")
+		}
+	}
+	if len(collectors) > 1 && key != "" && secret == "" {
+		return nil, errors.New("multi-site reporting needs a private sensor secret")
+	}
+	sender, err := tracker.New(key, "aof-js")
+	if err != nil {
+		return nil, err
+	}
+	for _, c := range collectors {
+		c.proxy = ip.Unmap()
+		c.sender = sender
+		if sender == nil || secret == "" {
+			continue
+		}
+		// Keep legacy single-site tokens. A site's multi-site key is independent
+		// of flag order, neighboring sites, API credentials and request headers.
+		c.sensorKey = []byte(secret)
+		if len(collectors) > 1 {
+			mac := hmac.New(sha256.New, c.sensorKey)
+			mac.Write([]byte("aof-js/site/v1\x00" + c.origin))
+			c.sensorKey = mac.Sum(nil)
+		}
+	}
+	return sender.Stop, nil
+}
+
+func (s *Sites) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	c := s.byHost[strings.ToLower(r.Host)]
+	if c == nil {
+		w.Header().Set("Cache-Control", "private, no-store")
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+	c.ServeHTTP(w, r)
+}
+
+func (s *Sites) Sweep() {
+	for _, c := range s.byHost {
+		c.Sweep()
+	}
 }
 
 func (c *Collector) peer(r *http.Request) netip.Addr {
@@ -230,13 +330,13 @@ func (c *Collector) step(path, kind string, now int64, peer netip.Addr) (int, []
 	e := p.state.Observe(observed)
 	e.Source = p.source
 	// A copied link may be followed from another network. Require both
-	// observations to agree before sending any address to the review queue.
+	// observations to agree before submitting an alert.
 	if c.sender != nil && peer.IsValid() && (kind == "links" || kind == "manifest") {
 		digest := sha256.Sum256([]byte(p.source + "|" + peer.String()))
 		if kind == "links" {
 			p.linkPeer = digest
 		} else if digest == p.linkPeer {
-			c.sender.Observe(peer, e)
+			c.sender.Observe(peer, e, c.sensorKey)
 		}
 	}
 	// A browser assertion is unverified. It can open a review on its own,
@@ -268,7 +368,8 @@ func (c *Collector) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	from := r.Header.Get("Sec-Fetch-Site")
 	origin := r.Header.Get("Origin")
 	// A no-referrer same-origin POST may carry an opaque origin.
-	if !strings.EqualFold(r.Host, c.host) || (from != "" && from != "same-origin" && from != "none") ||
+	if len(r.Header.Values("Origin")) > 1 || len(r.Header.Values("Sec-Fetch-Site")) > 1 ||
+		!strings.EqualFold(r.Host, c.host) || (from != "" && from != "same-origin" && from != "none") ||
 		(origin != "" && !strings.EqualFold(origin, c.origin) && !(origin == "null" && from == "same-origin")) {
 		w.WriteHeader(403)
 		return
@@ -326,9 +427,9 @@ func (c *Collector) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	c.mu.Unlock()
 	if e != nil {
 		site.Attribute(&e.Event, r.UserAgent())
-		c.logMu.Lock()
+		c.events.Lock()
 		err := c.events.Encode(e)
-		c.logMu.Unlock()
+		c.events.Unlock()
 		if err != nil {
 			w.WriteHeader(503)
 			return

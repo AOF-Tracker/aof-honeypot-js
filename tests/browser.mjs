@@ -44,13 +44,22 @@ try {
   const errors=[],requests=[];
   page.on("pageerror",e=>errors.push(e.message));
   page.on("request",r=>requests.push(r));
+  // Wait for a full paint after resizing so Chrome cannot reuse stale
+  // tiles from the previous viewport in the full-page screenshot.
+  async function capture() {
+    await page.evaluate(async () => {
+      await document.fonts.ready;
+      await new Promise(resolve => requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+    });
+    return page.screenshot({fullPage:true});
+  }
   for (const width of [1280,390]) {
     await page.setViewportSize({width,height:890});
     await page.goto(url+"/plain");
-    const before=await page.screenshot({fullPage:true});
+    const before=await capture();
     await page.goto(url+"/?q=private-test");
     await page.waitForFunction(()=>Boolean(document.querySelector("template")?.content.querySelector("a")));
-    const after=await page.screenshot({fullPage:true});
+    const after=await capture();
     const comparison=await compare(page,before,after);
     if(comparison.pixels>8 || comparison.delta>1) {
         await writeFile(out+"diff-before.png",before);

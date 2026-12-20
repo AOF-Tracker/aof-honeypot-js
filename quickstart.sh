@@ -8,7 +8,13 @@ case "${1:-demo}" in
     : "${2:?Pass your public origin, e.g. https://www.example.org}"
     make build >&2
     cat dist/snippet.html >&2
-    exec ./dist/aof-embed -origin "$2" -listen "${AOF_ADDR:-127.0.0.1:8791}"
+    shift
+    # Preserve each argument exactly, including ports and bracketed IPv6 hosts.
+    for origin in "$@"; do
+      shift
+      set -- "$@" -origin "$origin"
+    done
+    exec ./dist/aof-embed -listen "${AOF_ADDR:-127.0.0.1:8791}" "$@"
     ;;
   cloudflare|plan|deploy)
     mode=$1
@@ -17,5 +23,5 @@ case "${1:-demo}" in
     node scripts/tag.mjs
     exec node scripts/worker.mjs "$mode" "${2:-}"
     ;;
-  *) echo "Use demo, linux <origin>, cloudflare, plan <host> or deploy <host>" >&2; exit 2 ;;
+  *) echo "Use demo, linux <origin> [<origin> ...], cloudflare, plan <host> or deploy <host>" >&2; exit 2 ;;
 esac

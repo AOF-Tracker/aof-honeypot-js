@@ -13,7 +13,6 @@ import (
 	"log"
 	"net/http"
 	"net/netip"
-	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -99,7 +98,7 @@ func New(key, sensor string) (*Sender, error) {
 }
 
 // Observe never blocks the HTTP handler on AOF Tracker.
-func (s *Sender) Observe(addr netip.Addr, e site.Event) {
+func (s *Sender) Observe(addr netip.Addr, e site.Event, sensorKey []byte) {
 	if s == nil {
 		return
 	}
@@ -107,8 +106,8 @@ func (s *Sender) Observe(addr netip.Addr, e site.Event) {
 	if !ok {
 		return
 	}
-	if secret := os.Getenv("AOF_SENSOR_SECRET"); secret != "" {
-		mac := hmac.New(sha256.New, []byte(secret))
+	if len(sensorKey) > 0 {
+		mac := hmac.New(sha256.New, sensorKey)
 		mac.Write([]byte(report.Value))
 		report.SensorToken = hex.EncodeToString(mac.Sum(nil))
 	}

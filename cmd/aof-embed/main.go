@@ -52,7 +52,11 @@ func demo(mux *http.ServeMux, c *sensor.Collector) {
 
 func main() {
 	addr := flag.String("listen", "127.0.0.1:8791", "collector listen address")
-	origin := flag.String("origin", "", "public origin, including scheme and optional port")
+	var origins []string
+	flag.Func("origin", "public origin with scheme and optional port (repeat for each website)", func(value string) error {
+		origins = append(origins, value)
+		return nil
+	})
 	example := flag.Bool("demo", false, "also serve the example site on loopback")
 	snippet := flag.Bool("tag", false, "print the matching script tag and exit")
 	flag.Parse()
@@ -67,25 +71,36 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	mux := http.NewServeMux()
+	var sweep func()
+	key := os.Getenv("AOF_API_KEY")
 	if *example {
-		if !ln.Addr().(*net.TCPAddr).IP.IsLoopback() || *origin != "" {
+		if !ln.Addr().(*net.TCPAddr).IP.IsLoopback() || len(origins) != 0 {
 			log.Fatal("demo needs a loopback listener and no origin override")
 		}
-		*origin = "http://" + ln.Addr().String()
-	}
-	key, proxy := os.Getenv("AOF_API_KEY"), os.Getenv("AOF_PROXY_IP")
-	if *example {
-		key, proxy = "", ""
-	}
-	c, closeReports, err := sensor.NewReporting(*origin, os.Stdout, key, proxy)
-	if err != nil {
-		log.Fatal(err)
-	}
-	defer closeReports()
-	mux := http.NewServeMux()
-	mux.Handle(sensor.Prefix, c)
-	if *example {
+		key = ""
+		c, err := sensor.New("http://"+ln.Addr().String(), os.Stdout)
+		if err != nil {
+			log.Fatal(err)
+		}
+		mux.Handle(sensor.Prefix, c)
 		demo(mux, c)
+		sweep = c.Sweep
+	} else {
+		secret := os.Getenv("AOF_SENSOR_SECRET")
+		if len(origins) > 1 && key != "" && secret == "" {
+			secret, err = installationSecret()
+			if err != nil {
+				log.Fatal("cannot load private multi-site secret, set AOF_SENSOR_SECRET or check the user config directory: ", err)
+			}
+		}
+		sites, stop, err := sensor.NewSites(origins, os.Stdout, key, os.Getenv("AOF_PROXY_IP"), secret)
+		if err != nil {
+			log.Fatal(err)
+		}
+		defer stop()
+		mux.Handle(sensor.Prefix, sites)
+		sweep = sites.Sweep
 	}
 	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 4 * time.Second, ReadTimeout: 5 * time.Second, WriteTimeout: 5 * time.Second, IdleTimeout: 20 * time.Second, MaxHeaderBytes: 16384}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -101,7 +116,7 @@ func main() {
 	for {
 		select {
 		case <-tick.C:
-			c.Sweep()
+			sweep()
 		case <-ctx.Done():
 			timeout, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 			defer cancel()

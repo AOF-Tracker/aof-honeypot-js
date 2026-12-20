@@ -21,7 +21,7 @@ case "$(docker info --format '{{.Architecture}}')" in
   *) echo "Unsupported architecture"; exit 1 ;;
 esac
 {
- echo 'server { listen 8080; root /usr/share/nginx/html;'
+ echo 'server { listen 8080; listen 8081; root /usr/share/nginx/html;'
  cat nginx.conf
  echo '}'
 } > "$dir/default.conf"
@@ -30,41 +30,53 @@ esac
  cat "$dist/snippet.html"
 } > "$dir/index.html"
 chmod 644 "$dir/index.html" "$dir/default.conf"
-web=$(docker run --rm --pull=never -d -p 127.0.0.1::8080 \
+web=$(docker run --rm --pull=never -d -p 127.0.0.1::8080 -p 127.0.0.1::8081 \
  -v "$dir/default.conf:/etc/nginx/conf.d/default.conf:ro" \
  -v "$dir/index.html:/usr/share/nginx/html/index.html:ro" nginx:alpine)
 url=http://$(docker port "$web" 8080/tcp)
+second=http://localhost:$(docker port "$web" 8081/tcp | cut -d: -f2)
 collector=$(docker run --rm --pull=never -d --network "container:$web" --read-only \
  --cap-drop=ALL --user 65532:65532 --security-opt=no-new-privileges \
- -v "$dist/aof-embed-linux-$arch:/sensor:ro" --entrypoint /sensor nginx:alpine -origin "$url")
-URL="$url" node --input-type=module <<'JS'
+ -v "$dist/aof-embed-linux-$arch:/sensor:ro" --entrypoint /sensor nginx:alpine -origin "$url" -origin "$second")
+URL="$url" SECOND="$second" node --input-type=module <<'JS'
 import { chromium } from "playwright-core";
 import assert from "node:assert/strict";
-const url=process.env.URL;
-assert.match(url,/^http:\/\/127\.0\.0\.1:\d+$/);
+const second=process.env.SECOND;
+assert.match(second,/^http:\/\/localhost:\d+$/);
+const sites=[process.env.URL,second];
+assert.match(sites[0],/^http:\/\/127\.0\.0\.1:\d+$/);
 const b=await chromium.launch(process.env.CHROME?{executablePath:process.env.CHROME}:{channel:"chrome"});
 try{
- const p=await b.newPage();
- p.setDefaultTimeout(5000);
- await p.goto(url,{waitUntil:"networkidle"});
- assert.equal(await p.locator("template").count(),1);
- const ack=p.waitForResponse(r=>r.url().includes("/_signals/activity/"));
- await p.locator("summary").click();
- assert.equal((await ack).status(),204);
- assert.equal(await p.locator("details[open]").count(),1);
- const path=await p.evaluate(()=>document.querySelector("template").content.querySelector("a").pathname);
- const get=async path=>{
-  assert.match(path,/^\/_signals\/(links|manifest)\/[a-f0-9]{32}$/);
-  const r=await fetch(url+path);
-  assert.equal(r.status,200);
-  return r.json();
- };
- assert.deepEqual(await get((await get(path)).manifest),{items:[]});
+ for(const url of sites) {
+  const other=sites.find(site=>site!==url);
+  const p=await b.newPage();
+  p.setDefaultTimeout(5000);
+  await p.goto(url,{waitUntil:"networkidle"});
+  assert.equal(await p.locator("template").count(),1);
+  const ack=p.waitForResponse(r=>r.url().includes("/_signals/activity/"));
+  await p.locator("summary").click();
+  assert.equal((await ack).status(),204);
+  assert.equal(await p.locator("details[open]").count(),1);
+  const path=await p.evaluate(()=>document.querySelector("template").content.querySelector("a").pathname);
+  const get=async path=>{
+   assert.match(path,/^\/_signals\/(links|manifest)\/[a-f0-9]{32}$/);
+   assert.equal((await fetch(other+path)).status,404);
+   const r=await fetch(url+path);
+   assert.equal(r.status,200);
+   return r.json();
+  };
+  assert.deepEqual(await get((await get(path)).manifest),{items:[]});
+  assert.equal((await fetch(url+"/_signals/open",{
+    method:"POST",headers:{"X-Page-Event":"1",Origin:other}
+  })).status,403);
+  await p.close();
+ }
 } finally { await b.close(); }
 JS
 docker logs "$collector" 2>/dev/null | node --input-type=module -e '
 import assert from "node:assert/strict";
 import fs from "node:fs";
 const events=fs.readFileSync(0,"utf8").trim().split("\n").map(s=>JSON.parse(s));
-assert.deepEqual(events.map(e=>e.level),["observe","observe","review","alert"]);
-console.log("Nginx and the Linux collector passed the browser and link tests.");'
+const flow=["observe","observe","review","alert"];
+assert.deepEqual(events.map(e=>e.level),[...flow,...flow]);
+console.log("Two Nginx origins shared one Linux collector. Browser, isolation and link tests passed.");'

@@ -1,12 +1,12 @@
 # AOF JavaScript honeypot for existing websites
 
-[AOF Tracker](https://aoftracker.org/) · [Report API](https://aoftracker.org/docs#reports) · [Go server](https://github.com/AOF-Tracker/aof-honeypot-go) · [Cloudflare decoy](https://github.com/AOF-Tracker/aof-honeypot-cloudflare)
+[AOF Tracker](https://aoftracker.org/) · [Report API](https://aoftracker.org/docs#reports) · [Linux server](https://github.com/AOF-Tracker/aof-honeypot-go) · [Cloudflare decoy](https://github.com/AOF-Tracker/aof-honeypot-cloudflare)
 
 Add a small same-origin script to **a website you already operate**. Your current application continues serving its pages. The script places an inactive link in a template and records whether a client follows it and a second, linked resource. The collector handles only `/_signals/`. No dashboard, third-party browser requests or API credentials are added to the page.
 
 ## Quickstart for your site
 
-Start on a staging site. Confirm that `/_signals/` is unused. Pick **one** collector per origin and use the script tag it generates.
+Start on a staging site. Confirm that `/_signals/` is unused. Choose a collector and use the script tag it generates. **One Linux collector can serve [multiple websites](#multiple-websites-on-one-linux-collector)** with the same AOF Tracker API key.
 
 ```sh
 git clone https://github.com/AOF-Tracker/aof-honeypot-js.git
@@ -56,7 +56,34 @@ export AOF_PROXY_IP=127.0.0.1
 1. Run the service as an unprivileged user. It listens on `127.0.0.1:8791` by default. Change `AOF_ADDR` only if needed and match the upstream in [nginx.conf](nginx.conf).
 2. Include [the Nginx location](nginx.conf) inside the site's existing TLS server block. It routes only `/_signals/`, preserves the Host, replaces `X-Real-IP` with the connection address and drops cookies, credentials and referrers.
 3. Check the proxy configuration before reloading. Only trust the exact proxy IP. If there is another CDN in front, first configure Nginx to recover client addresses from trusted upstreams. Without `AOF_PROXY_IP` the collector uses the direct socket peer. A loopback proxy address is ineligible for upload.
-4. For a persistent service run `./dist/aof-embed -origin https://www.example.org -listen 127.0.0.1:8791` under your supervisor. Use `make linux` for static AMD64 and ARM64 builds. Use one collector per origin. State is in memory for up to ten minutes or 4,096 pages and resets on restart.
+4. For a persistent service run `./dist/aof-embed -origin https://www.example.org -listen 127.0.0.1:8791` under your supervisor. Use `make linux` for static AMD64 and ARM64 builds. Each origin keeps up to 4,096 pages in memory for up to ten minutes. Restarting clears active pages.
+
+### Multiple websites on one Linux collector
+
+Run one process on a host that can receive requests from each site's reverse proxy. Give the quickstart every exact public origin, including the scheme and any nonstandard port. The same script tag works on all of them.
+
+```sh
+umask 077
+export AOF_PROXY_IP=127.0.0.1
+# Load one approved AOF_API_KEY on the server to enable uploads.
+./quickstart.sh linux https://www.example.org https://shop.example.net > events.jsonl
+```
+
+For a service manager, use the compiled binary with a separate `-origin` flag for each website.
+
+```sh
+./dist/aof-embed -listen 127.0.0.1:8791 \
+  -origin https://www.example.org \
+  -origin https://shop.example.net
+```
+
+1. Include [nginx.conf](nginx.conf) in **each** TLS server block. Send only `/_signals/` to the same private address and preserve the original Host. Both examples assume one local Nginx proxy. Keep the collector private and have the proxy overwrite the client address. Configure one trusted upstream IP with `AOF_PROXY_IP`.
+2. Insert the generated `dist/snippet.html` on each website. The browser uses that website's own `/_signals/v1.js`. No central browser endpoint or cross-origin access is needed.
+3. Restart with the complete list when sites change. Use a distinct host and port combination per entry. Wildcards and duplicate hosts are rejected. List the apex and www separately only if they both serve pages and should count as separate sensors.
+
+Each site has its own page state and links. A link from one site returns 404 on the other. Unknown hosts and mismatched origins receive 403. All sites share one upload queue and API key. If one IP triggers alerts on two sites, AOF Tracker counts two sensors and one reporter. Repeated alerts from one site in a ten-minute UTC window update the same sighting.
+
+For multi-site reporting the service automatically creates a private `sensor.key` under `$XDG_CONFIG_HOME/aof-embed/` (by default `~/.config/aof-embed/` on Linux). Persist that file across restarts. On read-only hosts, supply a stable random `AOF_SENSOR_SECRET` from your secret store instead. The server derives separate per-site, per-IP tokens locally. Only the tokens and public report fields reach AOF Tracker. Reordering origins and rotating the API key preserve sensor identity. Replacing the sensor secret or switching between single-site and multi-site mode changes it.
 
 ### Insert the tag
 
@@ -81,11 +108,11 @@ Run `cat dist/snippet.html` and paste the complete generated tag once before `</
 
 The server sends `POST https://aoftracker.org/api/v1/reports` with bearer authentication. Each observation includes the IP and its type, UTC observation time, detector score as confidence, generic framework `AOF` and tags `behavioral`, `hunt-only` and `aof-js`. The payload omits the host site, request path, cookies, user agent, product claims and visitor identifiers. The IP itself is shared, so confirm that your deployment allows this before setting the key.
 
-HTTP 202 confirms that AOF Tracker processed the batch. Valid reports publish immediately. Each sensor contributes one sighting per IP in each ten-minute UTC window. Repeat alerts extend the time range. New unique indicators may also appear in the public aoftracker.org VirusTotal collection. Enable uploads only for observations you can share publicly.
+HTTP 202 confirms that AOF Tracker processed the batch. Valid reports publish immediately. Each sensor contributes one sighting per IP in each ten-minute UTC window. Repeat alerts extend the time range. New unique indicators may also appear in the public aoftracker.org VirusTotal collection and LevelBlue OTX pulse. Enable uploads only for observations you can share publicly.
 
 On Cloudflare, a private token derived from the Durable Object namespace and the observed IP lets AOF Tracker distinguish deployments. The token varies by IP. Public records show the sensor type and counts. They omit the token and deployment identity.
 
-On Linux, set a separate random `AOF_SENSOR_SECRET` per installation when multiple sensors share a reporter account. Generate it once with `openssl rand -hex 32` and keep it in the server’s secret store across restarts. The collector sends only a per-IP token. Without this setting the service counts one sensor per reporter and implementation for each IP.
+For separate single-site Linux processes sharing an account, set a distinct random `AOF_SENSOR_SECRET` per installation. Generate it once with `openssl rand -hex 32` and keep it in the server’s secret store across restarts. The collector sends only a per-IP token. Without this setting the service counts one sensor per reporter and implementation for each IP.
 
 A match can come from a crawler or shared address. Check it against your own telemetry before taking action.
 
@@ -109,6 +136,6 @@ For a standalone test with Go and Make, run `./quickstart.sh demo`. Compare [an 
 
 The [Go example](cmd/aof-embed/main.go) also shows how to render per-page markup with `Collector.Markup()`. Use that alternative with the same collector instance and private, uncached HTML. Call `Sweep()` periodically. Use `NewReporting` for server-side submissions and call its shutdown function after stopping handlers.
 
-Run `npm ci && make check` with Go, Node.js 24 and Chrome to check both collectors, page layout, the optional error signal, replay handling and intercepted uploads. Set `CHROME` to use another Chromium executable. To rebuild the minified script from [client.js](client.js), run `make client`. For a loopback Nginx smoke test with Docker and a local `nginx:alpine` image, run `make build linux && sh tests/nginx.sh`.
+Run `npm ci && make check` with Go, Node.js 24 and Chrome to check both collectors, page layout, the optional error signal, replay handling and intercepted uploads. Set `CHROME` to use another Chromium executable. To rebuild the minified script from [client.js](client.js), run `make client`. For a two-site loopback Nginx smoke test with Docker and a local `nginx:alpine` image, run `make build linux && sh tests/nginx.sh`.
 
 The [Go license](GO-LICENSE) covers the Go runtime. The Worker uses [ipaddr.js](IPADDR-LICENSE). See [security reporting](SECURITY.md).
