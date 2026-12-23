@@ -74,8 +74,12 @@ func main() {
 	mux := http.NewServeMux()
 	var sweep func()
 	key := os.Getenv("AOF_API_KEY")
-	if os.Getenv("AOF_MODE") == "shadow" {
+	switch mode := os.Getenv("AOF_MODE"); mode {
+	case "", "live":
+	case "shadow":
 		key = ""
+	default:
+		log.Fatal("AOF_MODE must be live or shadow")
 	}
 	if *example {
 		if !ln.Addr().(*net.TCPAddr).IP.IsLoopback() || len(origins) != 0 {

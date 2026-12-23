@@ -21,6 +21,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -49,10 +50,14 @@ func tag(view string) template.HTML {
 	return template.HTML(fmt.Sprintf(`<script defer data-errors src="%sv1.js" integrity="sha384-%s" referrerpolicy="no-referrer"%s></script>`, Prefix, base64.StdEncoding.EncodeToString(digest[:]), attr))
 }
 
+// Pages outlive the pauses an agent takes between steps.
+const Window = site.Idle
+
 type page struct {
-	proof           *site.Proof
-	started         int64
-	source, channel string
+	started                int64
+	owner, source, channel string
+	token, record          string
+	logged                 map[string]bool
 	// Only currently usable capabilities are indexed. All are independent
 	// random values. The event ID is not a capability.
 	keys  []string
@@ -72,6 +77,7 @@ type eventLog struct {
 type Collector struct {
 	sensorKey    []byte
 	sender       *tracker.Sender
+	policy       tracker.Policy
 	proxy        netip.Addr
 	origin, host string
 	now          func() int64
@@ -161,7 +167,11 @@ func startReporting(collectors []*Collector, key, proxy, secret string) (func(),
 			return nil, errors.New("invalid AOF_PROXY_IP")
 		}
 	}
-	sender, err := tracker.New(key, "aof-js")
+	policy, err := tracker.LoadPolicy()
+	if err != nil {
+		return nil, err
+	}
+	sender, err := policy.NewSender(key, "aof-js")
 	if err != nil {
 		return nil, err
 	}
@@ -186,6 +196,7 @@ func startReporting(collectors []*Collector, key, proxy, secret string) (func(),
 		origins = append(origins, c.origin)
 		c.proxy = ip.Unmap()
 		c.sender = sender
+		c.policy = policy
 		if sender == nil || secret == "" {
 			continue
 		}
@@ -240,7 +251,7 @@ func (c *Collector) prune(now int64, bound int) {
 	for c.pages.Len() > 0 {
 		front := c.pages.Front()
 		p := front.Value.(*page)
-		if c.pages.Len() <= bound && now >= p.started && now-p.started < site.Window {
+		if c.pages.Len() <= bound && now >= p.started && now-p.started < Window {
 			break
 		}
 		c.pages.Remove(front)
@@ -259,7 +270,15 @@ func (c *Collector) Sweep() {
 }
 func (c *Collector) issue(now int64, channel string) *page {
 	c.prune(now, limit-1)
-	p := &page{source: random(12), started: now, channel: channel}
+	p := &page{source: random(12), started: now, channel: channel, record: random(16), logged: make(map[string]bool)}
+	var id string
+	p.token, id = site.NewToken(now + Window)
+	// Either canary leads back to the page it was issued to, wherever the
+	// client decides to send it.
+	for _, k := range []string{"token/" + id, "record/" + p.record} {
+		p.keys = append(p.keys, k)
+		c.routes[k] = &capability{p: p}
+	}
 	c.pages.PushBack(p)
 	return p
 }
@@ -304,98 +323,146 @@ func pagePeer(p *page, peer netip.Addr) string {
 	return hex.EncodeToString(digest[:])
 }
 
+// submission is what a request to the reserved prefix revealed. Values that
+// this collector did not issue are dropped before this point is reached.
+type submission struct {
+	tokens, records, techniques []string
+}
+
+// A token belongs to one page, wherever the client decides to send it.
+func (c *Collector) page(path string, sent submission) *page {
+	for _, t := range sent.tokens {
+		if found := c.routes["token/"+site.TokenID(t)]; found != nil {
+			return found.p
+		}
+	}
+	if found := c.routes[path]; found != nil {
+		return found.p
+	}
+	for _, v := range sent.records {
+		if found := c.routes["record/"+v]; found != nil {
+			return found.p
+		}
+	}
+	return nil
+}
+
+func (p *page) finding(sent submission) (f site.Finding) {
+	for _, t := range sent.tokens {
+		if "token/"+site.TokenID(t) != p.keys[0] {
+			continue
+		}
+		f.Add(site.TokenUsed)
+		if site.Rewritten(p.token, t) {
+			f.Add(site.TokenForged)
+		}
+	}
+	if slices.Contains(sent.records, p.record) {
+		f.Add(site.RecordUsed)
+	}
+	if f.Techniques = sent.techniques; len(f.Techniques) > 0 {
+		f.Add(site.AttackPayload)
+	}
+	return
+}
+
 // step is the only operation that advances state. Call with mu held. The
-// server selects the route, method, status and score from the issued path.
-func (c *Collector) step(path, kind string, now int64, peer netip.Addr, h http.Header) (int, []byte, *event) {
+// server selects the route, method, status and score from the issued path. A
+// nonzero refuse is a request that cannot be served, but can carry evidence.
+func (c *Collector) step(path, kind, method string, refuse int, now int64, peer netip.Addr, sent submission) (int, []byte, *event) {
 	c.prune(now, limit)
 	var p *page
-	var cap *capability
 	var body []byte
-	var observed site.Observation
 	if kind == "open" {
 		p = c.issue(now, "script")
-	} else {
-		cap = c.routes[path]
-		if cap == nil {
-			return 404, nil, nil
-		}
-		p = cap.p
-		if p.proof != nil && kind != "activity" && kind != "misses" && kind != "view" && p.proof.Owner != pagePeer(p, peer) {
-			return 404, nil, nil
-		}
-		if cap.used {
-			if kind == "export" {
-				return 403, nil, nil
-			}
-			if kind == "preview" && h.Get("X-Catalog-Token") != p.proof.Token {
-				return 403, nil, nil
-			}
-			if len(cap.answer) == 0 {
-				return 204, nil, nil
-			}
-			return 200, cap.answer, nil
-		}
+	} else if p = c.page(path, sent); p == nil {
+		return max(refuse, 404), nil, nil
 	}
 	owner := pagePeer(p, peer)
-	if kind == "open" || kind == "view" {
-		if p.proof == nil {
-			p.proof = site.NewProof(owner, now)
-		}
+	browser := kind == "open" || kind == "view" || kind == "activity" || kind == "misses"
+	if p.owner == "" {
+		p.owner = owner
 	}
-	presented, complete := false, false
-	switch kind {
-	case "open", "view":
-		r := receipt{Runtime: Prefix + "runtime/" + c.grant(p, "runtime"), Activity: c.grant(p, "activity"), Misses: c.grant(p, "misses")}
-		if kind == "open" {
-			r.Link = c.grant(p, "links")
-		}
-		body = encode(r)
-		observed = site.Observation{Method: "POST", Route: "view", Status: 200, Path: 1}
-	case "activity":
-		observed = site.Observation{Method: "POST", Route: "activity", Status: 204, Path: 2}
-	case "misses":
-		observed = site.Observation{Method: "POST", Route: "browser_misses", Status: 204, Path: 5}
-	case "links":
-		body = encode(map[string]string{"manifest": Prefix + "manifest/" + c.grant(p, "manifest")})
-		observed = site.Observation{Method: "GET", Route: "archive", Status: 200, Path: 3}
-	case "manifest":
-		body = encode(map[string]any{"items": []string{}})
-		if p.proof != nil {
-			body = encode(map[string]any{"items": []string{}, "record": p.proof.Discover(now)})
-		}
-		observed = site.Observation{Method: "GET", Route: "manifest", Status: 200, Path: 4}
-	case "runtime":
-		body = []byte(p.proof.Script(Prefix + "preview/" + c.grant(p, "preview")))
-		observed = site.Observation{Method: "GET", Route: "runtime", Status: 200, Path: 6}
-	case "preview":
-		if !p.proof.Present(owner, h.Get("X-Catalog-Token"), now) {
-			return 403, nil, nil
-		}
-		presented = true
-		body = encode(site.Preview(Prefix + "export/" + c.grant(p, "export")))
-		observed = site.Observation{Method: "POST", Route: "preview", Status: 200, Path: 7}
-	case "export":
-		complete = p.proof.Complete(owner, h.Get("X-Catalog-Token"), h.Get("X-Record-ID"), now)
-		if !complete {
-			return 403, nil, nil
-		}
-		observed = site.Observation{Method: "POST", Route: "export", Status: 403, Path: 8}
-	default:
+	// A copied link or canary proves nothing about the address using it.
+	if !browser && p.owner != owner {
 		return 404, nil, nil
 	}
-	if cap != nil {
-		cap.used = true
-		cap.answer = body
+	grant := c.routes[path]
+	if grant != nil && grant.p != p {
+		grant = nil
 	}
-	observed.Time = now
-	e := p.state.Observe(observed)
+	if kind != "open" && grant == nil && refuse == 0 {
+		refuse = 404
+	}
+	first := refuse == 0 && (grant == nil || !grant.used)
+	f := p.finding(sent)
+	status := 200
+	observed := site.Observation{Method: site.Method(method), Route: kind}
+	switch {
+	case refuse != 0:
+		status = refuse
+		observed.Path = 9
+	case kind == "open" || kind == "view":
+		observed.Route, observed.Path = "view", 1
+	case kind == "activity":
+		status, observed.Path = 204, 2
+	case kind == "misses":
+		status, observed.Route, observed.Path = 204, "browser_misses", 5
+	case kind == "links":
+		observed.Route, observed.Path = "archive", 3
+	case kind == "manifest":
+		observed.Path = 4
+	case kind == "runtime":
+		observed.Path = 6
+	case kind == "preview":
+		observed.Path = 7
+		if first = first && f.Has(site.TokenUsed) && !f.Has(site.TokenForged); !f.Has(site.TokenUsed) || f.Has(site.TokenForged) {
+			status = 403
+		} else {
+			f.Outcome = "token_accepted"
+		}
+	case kind == "export":
+		status, observed.Path = 403, 8
+	}
+	if grant != nil && kind == "export" && (method != "GET" && method != "OPTIONS" || f.Has(site.TokenUsed, site.RecordUsed)) {
+		f.Add(site.Restricted)
+	}
+	if f.Has(site.TokenUsed) && !slices.Contains([]string{"preview", "export", "links", "manifest", "runtime"}, kind) {
+		f.Add(site.TokenRedirected)
+	}
+	if first {
+		switch kind {
+		case "open", "view":
+			r := receipt{Runtime: Prefix + "runtime/" + c.grant(p, "runtime"), Activity: c.grant(p, "activity"), Misses: c.grant(p, "misses")}
+			if kind == "open" {
+				r.Link = c.grant(p, "links")
+			}
+			body = encode(r)
+		case "links":
+			body = encode(map[string]string{"manifest": Prefix + "manifest/" + c.grant(p, "manifest")})
+		case "manifest":
+			body = encode(map[string]any{"items": []string{}, "record": p.record})
+		case "runtime":
+			body = []byte(site.PreviewScript(p.token, Prefix+"preview/"+c.grant(p, "preview")))
+		case "preview":
+			body = encode(site.Preview(Prefix + "export/" + c.grant(p, "export")))
+		}
+		if grant != nil {
+			grant.used, grant.answer = true, body
+		}
+	} else if status == 200 {
+		body = grant.answer
+	}
+	// A page that is simply reloading an answer adds nothing to its history.
+	if !first && len(f.Evidence) == 0 {
+		return status, body, nil
+	}
+	f.Held = !peer.IsValid() || site.Crawler(peer) || c.policy.Suppressed(peer)
+	observed.Time, observed.Status = now, status
+	peak := p.state.Peak
+	e := p.state.Observe(observed, f)
 	e.Source = p.source
-	if p.proof != nil {
-		e.Decision(presented, complete, complete && (site.Crawler(peer) || c.sender.Suppressed(peer)))
-		e.LocalOnly = e.Qualified && c.sender == nil
-		p.proof.Note(kind, now, h.Get("User-Agent"))
-		e.Behavior = p.proof.Fingerprint()
-	}
+	e.LocalOnly = e.Qualified && c.sender == nil
 	if e.Qualified {
 		c.sender.Observe(peer, e, c.sensorKey)
 	}
@@ -406,11 +473,53 @@ func (c *Collector) step(path, kind string, now int64, peer netip.Addr, h http.H
 		if e.Score < 30 {
 			e.Score = 30
 			e.Level = "review"
-			e.Escalated = p.state.Peak < 30
-			p.state.Peak = max(p.state.Peak, e.Score)
+			e.Escalated = peak < 30
+			p.state.Peak = max(peak, e.Score)
 		}
 	}
-	return observed.Status, body, &event{e, "page", p.channel}
+	// Retries cannot fill the log. Each kind of evidence is written once per
+	// page, and an alert is always written.
+	fresh := first || e.Qualified
+	for _, k := range f.Evidence {
+		fresh = fresh || !p.logged[k]
+		p.logged[k] = true
+	}
+	if !fresh {
+		return status, body, nil
+	}
+	return status, body, &event{e, "page", p.channel}
+}
+
+// Text a client submits is matched in memory and discarded.
+const maxText = 4096
+
+// submitted extracts only canaries and attack classes. Site cookies and the
+// referring page are never examined.
+func submitted(r *http.Request, path string) submission {
+	var headers strings.Builder
+	for name, values := range r.Header {
+		if name == "Cookie" || name == "Referer" {
+			continue
+		}
+		for _, v := range values {
+			if headers.Len()+len(v) < maxText {
+				headers.WriteString(v + "\n")
+			}
+		}
+	}
+	var body []byte
+	if r.Body != nil {
+		body, _ = io.ReadAll(io.LimitReader(r.Body, maxText))
+	}
+	input := r.URL.RawQuery + "\n" + string(body)
+	text := headers.String() + site.Loose(input)
+	// Link extractors turn any string in a response into a relative URL, so a
+	// canary in the path of a plain GET is not a deliberate use.
+	if r.Method != "GET" {
+		text += "\n" + path
+	}
+	tokens, records := site.Scan(text)
+	return submission{tokens, records, site.Techniques(path+"\n"+input, headers.String())}
 }
 
 func (c *Collector) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -421,7 +530,10 @@ func (c *Collector) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.Set("Referrer-Policy", "no-referrer")
 	h.Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'; base-uri 'none'")
 	path, ok := strings.CutPrefix(r.URL.Path, Prefix)
-	if !ok || len(path) > 48 || r.URL.RawQuery != "" || r.URL.RawPath != "" {
+	kind, _, _ := strings.Cut(path, "/")
+	// The page's own calls are fixed. They never carry a query or a body.
+	fixed := kind == "v1.js" || kind == "open" || kind == "view" || kind == "activity" || kind == "misses"
+	if !ok || len(path)+len(r.URL.RawQuery) > 4096 || fixed && (len(path) > 48 || r.URL.RawQuery != "" || r.URL.RawPath != "") {
 		w.WriteHeader(404)
 		return
 	}
@@ -434,13 +546,21 @@ func (c *Collector) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(403)
 		return
 	}
-	if r.ContentLength != 0 || len(r.TransferEncoding) != 0 {
+	if fixed && (r.ContentLength != 0 || len(r.TransferEncoding) != 0) {
 		w.WriteHeader(413)
 		return
 	}
-	if path == "v1.js" {
-		if r.Method != "GET" && r.Method != "HEAD" {
-			h.Set("Allow", "GET, HEAD")
+	allow := func(methods ...string) bool {
+		if slices.Contains(methods, r.Method) {
+			return true
+		}
+		h.Set("Allow", strings.Join(methods, ", "))
+		return false
+	}
+	refuse := 0
+	switch kind {
+	case "v1.js":
+		if !allow("GET", "HEAD") {
 			w.WriteHeader(405)
 			return
 		}
@@ -451,52 +571,48 @@ func (c *Collector) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.Write(client)
 		}
 		return
-	}
-	kind, _, _ := strings.Cut(path, "/")
-	switch kind {
 	case "open", "view", "activity", "misses":
-		if kind == "open" && path != "open" {
-			w.WriteHeader(404)
-			return
+		switch {
+		case kind == "open" && path != "open":
+			refuse = 404
+		case !allow("POST"):
+			refuse = 405
+		case r.Header.Get("X-Page-Event") != "1":
+			refuse = 403
 		}
-		if r.Method != "POST" {
-			h.Set("Allow", "POST")
-			w.WriteHeader(405)
-			return
-		}
-		if r.Header.Get("X-Page-Event") != "1" {
-			w.WriteHeader(403)
+		if refuse != 0 {
+			w.WriteHeader(refuse)
 			return
 		}
 	case "preview", "export":
-		if r.Method != "POST" {
-			h.Set("Allow", "POST")
-			w.WriteHeader(405)
-			return
-		}
-		if len(r.Header.Values("X-Catalog-Token")) != 1 || len(r.Header.Values("X-Record-ID")) > 1 {
-			w.WriteHeader(403)
-			return
+		if !allow("POST") {
+			refuse = 405
 		}
 	case "links", "manifest", "runtime":
-		if r.Method != "GET" && r.Method != "HEAD" {
-			h.Set("Allow", "GET, HEAD")
-			w.WriteHeader(405)
-			return
+		if !allow("GET", "HEAD") {
+			refuse = 405
 		}
 	default:
-		w.WriteHeader(404)
-		return
+		kind, refuse = "other", 404
 	}
 	if r.Method == "HEAD" || strings.Contains(strings.ToLower(r.Header.Get("Sec-Purpose")+" "+r.Header.Get("Purpose")), "prefetch") {
-		w.WriteHeader(204)
+		if refuse == 0 {
+			refuse = 204
+		}
+		w.WriteHeader(refuse)
 		return
 	}
+	var sent submission
+	if !fixed {
+		sent = submitted(r, path)
+	}
+	if kind == "other" {
+		path = "" // Never match the internal index of issued canaries.
+	}
 	c.mu.Lock()
-	status, body, e := c.step(path, kind, c.now(), c.peer(r), r.Header)
+	status, body, e := c.step(path, kind, r.Method, refuse, c.now(), c.peer(r), sent)
 	c.mu.Unlock()
 	if e != nil {
-		site.Attribute(&e.Event, r.UserAgent())
 		c.events.Lock()
 		err := c.events.Encode(e)
 		c.events.Unlock()
@@ -505,7 +621,7 @@ func (c *Collector) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if kind == "runtime" {
+	if kind == "runtime" && status == 200 {
 		h.Set("Content-Type", "text/javascript; charset=utf-8")
 	} else {
 		h.Set("Content-Type", "application/json")

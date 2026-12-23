@@ -20,6 +20,6 @@ check: test build
 	cp dist/snippet.html dist/linux-snippet.html
 	node scripts/tag.mjs
 	cmp dist/linux-snippet.html dist/snippet.html
-	node --test tests/tracker.test.mjs
+	node --test tests/tracker.test.mjs tests/evidence.test.mjs
 	WRANGLER_SEND_METRICS=false ./node_modules/.bin/wrangler deploy --dry-run --outdir dist/worker
-	node tests/integration.mjs
+	node tests/decisions.mjs

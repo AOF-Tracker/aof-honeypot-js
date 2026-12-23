@@ -82,6 +82,11 @@ try{
     const attempt=await fetch(url+next.export,{method:"POST",headers:{...headers,"X-Record-ID":record}});
     assert.equal(attempt.status,403);
   }
+  // Only the decoy token crosses the proxy as a bearer credential.
+  const elsewhere=async token=>assert.equal((await fetch(url+"/_signals/admin",{headers:{Authorization:"Bearer "+token}})).status,404);
+  await elsewhere("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefgh");
+  await elsewhere(token);
+  assert.equal((await fetch(url+next.export+"?q=1",{method:"POST",headers,body:"x".repeat(20000)})).status,403);
   assert.equal((await fetch(url+"/_signals/open",{
     method:"POST",headers:{"X-Page-Event":"1",Origin:other}
   })).status,403);
@@ -93,8 +98,9 @@ docker logs "$collector" 2>/dev/null | node --input-type=module -e '
 import assert from "node:assert/strict";
 import fs from "node:fs";
 const events=fs.readFileSync(0,"utf8").trim().split("\n").map(s=>JSON.parse(s));
-const flow=["observe","observe","review","review","review","review","alert"];
+const flow=["observe","observe","review","review","review","review","alert","review"];
 assert.equal(events.filter(e=>e.qualified && e.local_only).length,2);
 assert(!JSON.stringify(events).includes("eyJ"));
 assert.deepEqual(events.map(e=>e.level),[...flow,...flow]);
+assert.equal(events.filter(e=>e.reasons?.includes("decoy_token_redirected")).length,2);
 console.log("Two Nginx origins shared one Linux collector. Browser, isolation and shadow credential tests passed.");'

@@ -62,7 +62,7 @@ func TestAlertIntegration(t *testing.T) {
 		req.RemoteAddr = peer + ":2222"
 		req.Header.Set("X-Real-IP", forwarded)
 		req.Header.Set("X-Page-Event", "1")
-		req.Header.Set("User-Agent", "artex/private")
+		req.Header.Set("User-Agent", "private-agent/1.0")
 		req.Header.Set("Cookie", "private=secret")
 		w := httptest.NewRecorder()
 		s.ServeHTTP(w, req)

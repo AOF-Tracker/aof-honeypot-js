@@ -129,7 +129,7 @@ func TestNoScriptAndExpiry(t *testing.T) {
 	if len(es) != 1 || es[0].Browser != "" || es[0].Channel != "html" || es[0].Level != "review" {
 		t.Fatal(es)
 	}
-	z.nowSec += 600
+	z.nowSec += Window
 	if z.send("GET", path).Code != 404 || len(z.routes) != 0 {
 		t.Fatal("expiry")
 	}
@@ -182,10 +182,10 @@ func TestBoundedState(t *testing.T) {
 	for range limit {
 		z.Markup()
 	}
-	if len(z.routes) != 2*limit || z.pages.Len() != limit || z.send("GET", Prefix+"links/"+first.Link).Code != 404 {
+	if len(z.routes) != 4*limit || z.pages.Len() != limit || z.send("GET", Prefix+"links/"+first.Link).Code != 404 {
 		t.Fatal("eviction")
 	}
-	z.nowSec += 601
+	z.nowSec += Window + 1
 	z.Sweep()
 	if len(z.routes) > 0 || z.pages.Len() > 0 {
 		t.Fatal("sweep")

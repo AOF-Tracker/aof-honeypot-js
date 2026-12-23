@@ -40,9 +40,9 @@ export function publicAddress(input) {
   } catch { return; }
 }
 
-// Never pass request headers, target details or unverified product claims through.
+// Never pass request headers, target details or submitted values through.
 export function reportFor(input, event, sensor) {
-  if (event?.qualified!==true || !event.escalated || event.level!=="alert" || event.score!==90) return;
+  if (event?.local_only || event?.qualified!==true || !event.escalated || event.level!=="alert" || event.score!==90) return;
   const value = publicAddress(input);
   if (!value || isCrawler(value)) return;
   return {

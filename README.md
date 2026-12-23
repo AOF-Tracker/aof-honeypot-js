@@ -41,7 +41,7 @@ The deploy command passes server secrets through a temporary private file to [Wr
 
 Use `./node_modules/.bin/wrangler tail` to check events. The Worker uses [CF-Connecting-IP](https://developers.cloudflare.com/fundamentals/reference/http-headers/#cf-connecting-ip) on direct requests and skips reports on marked Worker subrequests. Limit traffic at the edge, monitor Durable Object usage and set appropriate retention for provider logs. The local tests cannot measure your production costs.
 
-The Worker needs no Go toolchain. For a local check, run `./quickstart.sh cloudflare` and request [the script](http://127.0.0.1:8787/_signals/v1.js). There is no homepage on the collector. Production accepts the exact HTTPS origin configured by the deployment script. A Durable Object expires each page after ten minutes.
+The Worker needs no Go toolchain. For a local check, run `./quickstart.sh cloudflare` and request [the script](http://127.0.0.1:8787/_signals/v1.js). There is no homepage on the collector. Production accepts the exact HTTPS origin configured by the deployment script. A Durable Object expires each page after 30 minutes.
 
 ### Linux deployment
 
@@ -56,9 +56,9 @@ export AOF_PROXY_IP=127.0.0.1
 ```
 
 1. Run the service as an unprivileged user. It listens on `127.0.0.1:8791` by default. Change `AOF_ADDR` only if needed and match the upstream in [nginx.conf](nginx.conf).
-2. Include [the Nginx location](nginx.conf) inside the site's existing TLS server block. It routes only `/_signals/`, preserves the Host, replaces `X-Real-IP` with the connection address and drops cookies, credentials and referrers.
+2. Include [the Nginx location](nginx.conf) inside the site's existing TLS server block. It routes only `/_signals/`, preserves the Host, replaces `X-Real-IP` with the connection address and drops cookies, site credentials and referrers.
 3. Check the proxy configuration before reloading. Only trust the exact proxy IP. If there is another CDN in front, first configure Nginx to recover client addresses from trusted upstreams. Without `AOF_PROXY_IP` the collector uses the direct socket peer. A loopback proxy address is ineligible for upload.
-4. For a persistent service run `./dist/aof-embed -origin https://www.example.org -listen 127.0.0.1:8791` under your supervisor. Use `make linux` for static AMD64 and ARM64 builds. Each origin keeps up to 4,096 pages in memory for up to ten minutes. Restarting clears active pages.
+4. For a persistent service run `./dist/aof-embed -origin https://www.example.org -listen 127.0.0.1:8791` under your supervisor. Use `make linux` for static AMD64 and ARM64 builds. Each origin keeps up to 4,096 pages in memory for up to 30 minutes. Restarting clears active pages.
 
 ### Multiple websites on one Linux collector
 
@@ -118,7 +118,7 @@ Persist the private `aof-embed` configuration directory across upgrades and API 
 
 Set `AOF_MODE=live` and supply `AOF_API_KEY` to publish qualifying alerts. A configured key defaults to live sharing when the mode is unset. Restart or redeploy to change modes. Shadow events stay local and never enter a replay queue. Check the active mode after a redeploy.
 
-The server sends `POST https://aoftracker.org/api/v1/reports` with bearer authentication. Each observation includes the IP and its type, UTC observation time, detector score as confidence, generic framework `AOF` and tags `behavioral`, `hunt-only` and `aof-js`. The payload omits the host site, request path, cookies, user agent, product claims and visitor identifiers. The IP itself is shared, so confirm that your deployment allows this before setting the key.
+The server sends `POST https://aoftracker.org/api/v1/reports` with bearer authentication. Each observation includes the IP and its type, UTC observation time, detector score as confidence, generic framework `AOF` and tags `behavioral`, `hunt-only` and `aof-js`. The payload omits the host site, request path, cookies, user agent, submitted values and visitor identifiers. The IP itself is shared, so confirm that your deployment allows this before setting the key.
 
 HTTP 202 confirms that AOF Tracker processed the batch. Valid reports publish immediately. Each sensor contributes one sighting per IP in each ten-minute UTC window. Repeat alerts extend the time range. New unique indicators may also appear in the public aoftracker.org VirusTotal collection and LevelBlue OTX pulse. Enable uploads only for observations you can share publicly.
 
@@ -126,40 +126,50 @@ On Cloudflare, a private token derived from the Durable Object namespace and the
 
 For separate single-site Linux processes sharing an account, set a distinct random `AOF_SENSOR_SECRET` per installation. Generate it once with `openssl rand -hex 32` and keep it in the server’s secret store across restarts. Alert submissions include a per-IP token when this is set. Without this setting the service counts one sensor per reporter and implementation for each IP.
 
-An authorized tester or a sophisticated scanner can reproduce this behavior. Verify the context in your own telemetry before taking action.
+An authorized tester can reproduce this behavior. Verify the context in your own telemetry before taking action.
 
 Delivery is best effort. The Go sender uses a bounded in-memory queue and batches up to 50 alerts. The Worker uses `waitUntil` for background delivery. Failures are logged without request bodies or keys. The sender pauses after HTTP 429. There is no durable retry queue. For HTTP 401, check the approved key and restart or redeploy after replacing it.
 
 ## What qualifies
 
-The integrity-pinned embed is unchanged. The page response supplies a separate, inactive JavaScript runtime and an unlinked resource. They contain different pieces of synthetic data. The browser never calls the preview or export operation during normal use. The page expires in ten minutes and the evidence must come from the same host and address. Clients that never open the page sensor can be missed.
+The page response supplies an inactive JavaScript runtime and an unlinked resource. Each contains a different synthetic value. The browser never uses either one during normal use.
 
-**Upgrading Nginx** — reinstall the [location snippet](nginx.conf) on every participating site to pass the two dedicated decoy headers. Cookies and Authorization stay out of the collector. The site tag and existing proxy address can stay as they are.
+An alert needs **two kinds of evidence from one page and one address within ten minutes**. The client has to use a value it could only have learned by reading those resources, and it has to attack something.
+
+| Reading | Attacking |
+| --- | --- |
+| Sent the token found in the runtime | Rewrote the token's header or claims |
+| Sent the record ID found in the unlinked resource | Sent the token to an address it was not issued for |
+| | Tried the operator-only export |
+| | Sent an injection, traversal or similar payload |
+
+A rewritten token shows both at once and qualifies in a single request.
 
 | Observed behavior | Result |
 | --- | --- |
 | Page view, script download, HEAD or declared prefetch | No upload |
-| Link or manifest traversal, repeated misses or client error signals | Local context or review, at most 55 points |
-| Use of the issued token for a preview | Local review, 75 points |
-| Attempt at the restricted operation using the same token and an independently obtained record ID within 60 seconds of both discoveries | Always denied with HTTP 403. The first qualifying attempt scores 90 and can report in live mode. |
+| Link or manifest traversal, or client error signals | Local context or review, at most 55 points |
+| Attack payloads alone | Local review, 70 points |
+| Use of an issued value alone | Local review, 75 points |
+| Both kinds of evidence | Alert, 90 points. Can report in live mode. |
 
-The JWT-shaped value consists of random synthetic data. It has no signing key, grants no permissions and is never accepted by a production service. The only response to a restricted attempt is a denial. A score is a triage weight, not a probability. No volume of passive requests can qualify. Events with `qualified=true` and `local_only=true` are useful for shadow validation.
+No value grants access, and the export always fails. A score is a triage weight, not a probability. A person testing the site by hand can also trigger an alert, so verify the context before taking action.
+
+**Only requests to `/_signals/` are examined.** The collector looks for its own values in headers, the query string and the first 4 KB of the body. It never reads cookies or the referring page. Tokens that belong to your site are discarded before anything is stored. The page's own calls still carry no query or body, and any that do are refused.
+
+**This sensor cannot see an agent that never touches it.** A client that attacks the rest of your site without loading the sensor produces no events here. Run a standalone decoy as well for broader coverage.
+
+**Upgrading Nginx.** Reinstall the [location snippet](nginx.conf) on every participating site. It now accepts small request bodies and forwards an `Authorization` header only when it contains the decoy token. Your site's own credentials and cookies stay out of the collector. The site tag and proxy address stay as they are.
 
 The [bundled address list](internal/site/crawlers.json) covers published [OpenAI](https://developers.openai.com/api/docs/bots), [Google](https://developers.google.com/crawling/docs/crawlers-fetchers/verify-google-requests) and [Bing](https://www.bing.com/toolbox/bingbot.json) crawler ranges. To refresh a pinned installation run `python3 scripts/update-crawlers.py` and rebuild or redeploy. The list has a check date and can go stale. It does not identify every scanner. Requests never trigger an external IP lookup. Set `AOF_EXCLUDE_CIDRS` to a comma-separated list of trusted monitor or test networks to exclude from reporting.
 
 The Worker also holds requests marked as verified bots by Cloudflare when that metadata is available. It skips marked Worker subrequests. Cloudflare secrets persist across deploys. Remove `AOF_EXCLUDE_CIDRS` with Wrangler when you no longer need a previously stored list.
 
-## Attribution stays local
+### Reading events
 
-The `behavior` field summarizes first observations of the script, links, manifest, token use and denied action. It records coarse time gaps and a broad client family. A plus sign indicates a client change. The `unverified_product` field is a claim from the client. Neither field affects detection, and neither goes to AOF Tracker. Public reports keep the generic `AOF` label.
+Each JSON event has a `source` that groups one page view for up to 30 minutes. `reasons` lists the evidence and `techniques` names broad payload classes such as `sql_injection`. `outcome` is `token_accepted`, `evidence_incomplete`, `qualified`, `replay` or `suppressed`. Each kind of evidence is logged once per page, so retries cannot fill the log. Events never contain addresses, submitted values, paths or user agents.
 
-To compare local alerts against **independently labeled** lab data, save the JSON events as one object per line and run the optional offline helper. Use non-framework test traffic that exercises the entire decoy as a control.
-
-```sh
-python3 scripts/attribute.py ARTEX=lab.jsonl CONTROL=control.jsonl < events.jsonl
-```
-
-The helper leaves the candidate unknown unless a fingerprint matches at least three separate labeled sessions, a qualifying control set is present and no other label or control shares that fingerprint. Never use the result alone to attribute an incident. No trained framework profiles ship with the collector.
+This collector detects. It does not identify which framework or product sent a request, and public reports use the generic `AOF` label.
 
 ## Local demo and development
 

@@ -22,10 +22,10 @@ func TestFilters(t *testing.T) {
 			t.Fatalf("non-public address accepted: %s", raw)
 		}
 	}
-	if _, err := New("bad", "test"); err == nil {
+	if _, err := (Policy{}).NewSender("bad", "test"); err == nil {
 		t.Fatal("invalid key accepted")
 	}
-	disabled, err := New("", "test")
+	disabled, err := (Policy{}).NewSender("", "test")
 	if err != nil || disabled != nil {
 		t.Fatal("expected disabled sender")
 	}
@@ -37,7 +37,7 @@ func TestPosting(t *testing.T) {
 	secret := []byte("private-installation-test")
 	// Public resolver addresses below are only inputs to a fake transport.
 	key := "aof_" + strings.Repeat("b", 64)
-	s, err := New(key, "test")
+	s, err := (Policy{}).NewSender(key, "test")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -62,7 +62,7 @@ func TestPosting(t *testing.T) {
 		return &http.Response{StatusCode: 202, Body: io.NopCloser(strings.NewReader("{}"))}, nil
 	})
 	ip := netip.MustParseAddr("::ffff:1.1.1.1")
-	e := site.Event{Level: "alert", Escalated: true, Qualified: true, Score: 90, Time: 1767225600, Source: "private", Claim: "private", Reasons: []string{"private"}}
+	e := site.Event{Level: "alert", Escalated: true, Qualified: true, Score: 90, Time: 1767225600, Source: "private", Reasons: []string{"private"}}
 	s.Observe(ip, site.Event{Level: "alert", Score: 70}, secret)
 	s.Observe(ip, site.Event{Level: "review", Escalated: true, Score: 35}, secret)
 	s.Observe(netip.MustParseAddr("127.0.0.1"), e, secret)
@@ -77,7 +77,7 @@ func TestPosting(t *testing.T) {
 }
 
 func TestRedirectAndRateLimit(t *testing.T) {
-	s, _ := New("aof_"+strings.Repeat("c", 64), "test")
+	s, _ := (Policy{}).NewSender("aof_"+strings.Repeat("c", 64), "test")
 	defer s.Stop()
 	calls := 0
 	s.client.Transport = capture(func(r *http.Request) (*http.Response, error) {
@@ -99,20 +99,32 @@ func TestRedirectAndRateLimit(t *testing.T) {
 func TestReportingSafeguards(t *testing.T) {
 	key := "aof_" + strings.Repeat("a", 64)
 	t.Setenv("AOF_MODE", "shadow")
-	if s, err := New(key, "test"); err != nil || s != nil {
-		t.Fatal("shadow mode created a sender")
-	}
-	t.Setenv("AOF_MODE", "live")
 	t.Setenv("AOF_EXCLUDE_CIDRS", "1.1.1.0/24, 2606:4700::/32")
-	s, err := New(key, "test")
-	if err != nil {
+	// Exclusions apply without a sender, so a shadow run matches a live one.
+	policy, err := LoadPolicy()
+	if err != nil || !policy.Shadow {
 		t.Fatal(err)
 	}
-	defer s.Stop()
-	if !s.Suppressed(netip.MustParseAddr("1.1.1.1")) || !s.Suppressed(netip.MustParseAddr("2606:4700::1")) || s.Suppressed(netip.MustParseAddr("8.8.8.8")) {
+	if s, err := policy.NewSender(key, "test"); err != nil || s != nil {
+		t.Fatal("shadow mode created a sender")
+	}
+	if !policy.Suppressed(netip.MustParseAddr("1.1.1.1")) || !policy.Suppressed(netip.MustParseAddr("2606:4700::1")) || policy.Suppressed(netip.MustParseAddr("8.8.8.8")) {
 		t.Fatal("exclusion mismatch")
 	}
-	if _, ok := observation(netip.MustParseAddr("1.1.1.1"), site.Event{Level: "alert", Score: 90, Escalated: true, Claim: "artex", Behavior: "v1/fixture"}, "test"); ok {
-		t.Fatal("attribution cannot qualify")
+	for name, value := range map[string]string{"AOF_MODE": "Shadow", "AOF_EXCLUDE_CIDRS": "broken"} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv(name, value)
+			if _, err := LoadPolicy(); err == nil {
+				t.Fatal("accepted an invalid setting")
+			}
+		})
+	}
+	e := site.Event{Level: "alert", Score: 90, Escalated: true}
+	if _, ok := observation(netip.MustParseAddr("1.1.1.1"), e, "test"); ok {
+		t.Fatal("reported an unqualified event")
+	}
+	e.Qualified, e.LocalOnly = true, true
+	if _, ok := observation(netip.MustParseAddr("1.1.1.1"), e, "test"); ok {
+		t.Fatal("reported a local event")
 	}
 }
