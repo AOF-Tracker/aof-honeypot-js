@@ -52,10 +52,11 @@ export function reportFor(input, event, sensor) {
   };
 }
 
-export async function submit(key, ip, event, sensor, send = fetch, namespace) {
+export async function submit(key, ip, event, sensor, send = fetch, namespace, source) {
   if (!key || Date.now() < pausedUntil) return;
   const report = reportFor(ip, event, sensor);
   if (!report) return;
+  if (source) report.source_id = source;
   if (!/^aof_[a-fA-F0-9]{64}$/.test(key)) {
     console.error("Invalid AOF_API_KEY format");
     return;

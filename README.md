@@ -6,7 +6,18 @@ Add a small same-origin script to **a website you already operate**. Your curren
 
 **Try it privately.** Set `AOF_MODE=shadow` before starting or deploying. This runs the complete detector with uploads disabled, even if a key is present. Without a key, events stay with your collector. See [what qualifies](#what-qualifies) before turning on sharing.
 
-## Quickstart for your site
+## Install on a Cloudflare site
+
+[Register](https://aoftracker.org/#access), verify your email and wait for approval. Then log in and open [Honeypots](https://aoftracker.org/honeypot). Under **JavaScript embed**, select **Set up with Cloudflare** and choose the website.
+
+Cloudflare asks you once to approve access. AOF Tracker uses that access to create the Worker, then revokes it and never stores it. There are two ways to add the sensor:
+
+- **On every page, automatically.** A Worker on the whole site adds the tag to your HTML pages. Every visit counts toward your Workers plan, which is 100,000 requests a day on Free. Past the limit, or if the Worker fails, visitors get your site without the sensor.
+- **With a script tag you add yourself.** The Worker handles only `/_signals/`. Choose this if another Worker already runs on the site.
+
+The key, reporting and [framework identification](#framework-identification) are set up for you. To remove the sensor, delete its `aof-honeypot` Worker in Cloudflare, then its key on the Honeypots page.
+
+## Set up by hand
 
 Start on a staging site. Confirm that `/_signals/` is unused. Choose a collector and use the script tag it generates. **One Linux collector can serve [multiple websites](#multiple-websites-on-one-linux-collector)** with the same AOF Tracker API key.
 
@@ -118,7 +129,7 @@ Persist the private `aof-embed` configuration directory across upgrades and API 
 
 Set `AOF_MODE=live` and supply `AOF_API_KEY` to publish qualifying alerts. A configured key defaults to live sharing when the mode is unset. Restart or redeploy to change modes. Shadow events stay local and never enter a replay queue. Check the active mode after a redeploy.
 
-The server sends `POST https://aoftracker.org/api/v1/reports` with bearer authentication. Each observation includes the IP and its type, UTC observation time, detector score as confidence, generic framework `AOF` and tags `behavioral`, `hunt-only` and `aof-js`. The payload omits the host site, request path, cookies, user agent, submitted values and visitor identifiers. The IP itself is shared, so confirm that your deployment allows this before setting the key.
+The server sends `POST https://aoftracker.org/api/v1/reports` with bearer authentication. Each observation includes the IP and its type, UTC observation time, detector score as confidence, framework `AOF` and tags `behavioral`, `hunt-only` and `aof-js`. It also carries the keyed hash described in [framework identification](#framework-identification). The report omits the host site, request path, cookies, user agent and submitted values. The IP itself is shared, so confirm that your deployment allows this before setting the key.
 
 HTTP 202 confirms that AOF Tracker processed the batch. Valid reports publish immediately. Each sensor contributes one sighting per IP in each ten-minute UTC window. Repeat alerts extend the time range. New unique indicators may also appear in the public aoftracker.org VirusTotal collection and LevelBlue OTX pulse. Enable uploads only for observations you can share publicly.
 
@@ -169,7 +180,17 @@ The Worker also holds requests marked as verified bots by Cloudflare when that m
 
 Each JSON event has a `source` that groups one page view for up to 30 minutes. `reasons` lists the evidence and `techniques` names broad payload classes such as `sql_injection`. `outcome` is `token_accepted`, `evidence_incomplete`, `qualified`, `replay` or `suppressed`. Each kind of evidence is logged once per page, so retries cannot fill the log. Events never contain addresses, submitted values, paths or user agents.
 
-This collector detects. It does not identify which framework or product sent a request, and public reports use the generic `AOF` label.
+## Framework identification
+
+In live mode the Cloudflare sensor also sends a summary of the requests of a visitor who used a decoy, including up to 64 requests from just before it, to AOF Tracker's fingerprint service, which compares it with known frameworks. A report starts with the generic `AOF` label and gets a framework's name only when the match is **confirmed**. Most sources are never named.
+
+| Sent | Never sent |
+| --- | --- |
+| Time, hostname, method and path | IP address |
+| Header names, and the values of `User-Agent`, `Accept`, `Accept-Encoding`, `Accept-Language`, `Content-Type`, `Sec-Fetch-Mode` and `Sec-Fetch-Dest` | Query strings, cookies, credentials and every other header value |
+| A hash of the TLS cipher list | Request and response bodies |
+
+Each address is replaced by a keyed hash that only your API key can produce. The service deletes the summary within about an hour and keeps the name of a confirmed match. Set `AOF_FINGERPRINT_ENABLED=0` to turn this off. Alerts work the same without it. Shadow mode sends nothing. The Linux collector does not identify frameworks.
 
 ## Local demo and development
 

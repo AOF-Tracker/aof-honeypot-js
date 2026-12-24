@@ -11,7 +11,7 @@ const posts = [];
 const build=mode=>new Miniflare(convertV4MiniflareOptions({
   cf:false, workers:[{name:"sensor",modulesRoot: folder, compatibilityDate:"2026-06-01",
   modules:[{type:"ESModule",path:folder+"worker.js"},
-    ...readdirSync(folder).filter(f=>f.endsWith("-client.txt"))
+    ...readdirSync(folder).filter(f=>f.endsWith(".txt"))
       .map(f=>({type:"Text",path:folder+f}))],
   durableObjects:{PAGES:{className:"PageSensor",useSQLite:true}},
   bindings:{AOF_MODE:mode,AOF_EXCLUDE_CIDRS:"8.8.8.0/24",AOF_API_KEY:key,AOF_ORIGIN:"https://shop.example"},

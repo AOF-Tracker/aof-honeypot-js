@@ -1,6 +1,8 @@
 import { DurableObject } from "cloudflare:workers";
 import client from "./client.txt";
 import { canary, classify, judge, loose, runtime, scan } from "./evidence.js";
+import { sourceId } from "./fingerprint.js";
+import { remember, serve, touched } from "./site.js";
 import { publicAddress, submit, held, enabled } from "./tracker.js";
 
 const prefix = "/_signals/";
@@ -142,6 +144,15 @@ async function prefixOf(request) {
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
+    const whole = env.AOF_INJECT==="1";
+    const site = whole && !url.pathname.startsWith(prefix);
+    // The site must keep working whatever happens in here.
+    if (site) ctx.passThroughOnException();
+    const addr = request.headers.get("CF-Connecting-IP");
+    const visitor = held(request,env,addr) ? undefined : publicAddress(addr);
+    const live = enabled(env);
+    if (whole && live && visitor) ctx.waitUntil(remember(request,env,visitor));
+    if (site) return serve(request,url);
     if (!url.pathname.startsWith(prefix) || (env.AOF_ORIGIN && url.origin!==env.AOF_ORIGIN)) return response(404);
     const path = url.pathname.slice(prefix.length);
     // The page's own calls are fixed. They never carry a query or a body.
@@ -187,17 +198,19 @@ export default {
     const page = kind==="open" ? token() : (sent.tokens?.[0]?.id || key || sent.records?.[0] || "").slice(0,32);
     if (!page) return response(refuse);
     const stub = env.PAGES.get(env.PAGES.idFromName(url.host+"|"+page));
-    const addr=h.get("CF-Connecting-IP");
-    const ip=publicAddress(addr);
-    const excluded=held(request,env,ip);
     let peer="";
     if(addr) {
       const bytes=new TextEncoder().encode(page+"|"+addr);
       peer=new Uint8Array(await crypto.subtle.digest("SHA-256",bytes)).toHex();
     }
-    const result=await stub.step({kind,method,page,key,peer,held:excluded,refuse,...sent,live:enabled(env)});
-    if (result.alert && enabled(env) && ip && !excluded) {
-      ctx.waitUntil(submit(env.AOF_API_KEY,ip,result.alert,"aof-js",fetch,env.PAGES));
+    const result=await stub.step({kind,method,page,key,peer,held:!visitor,refuse,...sent,live});
+    if (live && visitor) {
+      // Loading a page is not a decoy. Only a value read out of it is.
+      if (whole && (result.alert || (result.status===200 && ["link","manifest","runtime","preview"].includes(kind)))) {
+        ctx.waitUntil(touched(env,visitor));
+      }
+      if (result.alert) ctx.waitUntil(submit(env.AOF_API_KEY,visitor,result.alert,"aof-js",fetch,env.PAGES,
+        whole ? await sourceId(env,visitor) : undefined));
     }
     if(result.script) return new Response(result.script,{headers:{...headers,"Content-Type":"text/javascript; charset=utf-8"}});
     return response(result.status,result.data);
