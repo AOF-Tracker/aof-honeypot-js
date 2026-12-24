@@ -7,18 +7,31 @@ import { eventFor, observe, sourceId } from "./fingerprint.js";
 const keep = 300_000;   // since an address was last seen
 const each = 64;        // requests remembered per address
 const addresses = 2048;
+const all = 16_384;     // requests remembered in total, about 30 MB of the 128 MB limit
 const recent = new Map();
+let count = 0;
+
+function forget(ip) {
+  count -= recent.get(ip)?.events.length ?? 0;
+  recent.delete(ip);
+}
 
 function entry(ip, now) {
   let seen = recent.get(ip);
-  if (seen && now-seen.last > keep) seen = undefined;
+  if (seen && now-seen.last > keep) { forget(ip); seen = undefined; }
   recent.delete(ip);    // Reinsert, so the oldest address is always first.
   seen ??= {events:[], touched:false};
   seen.last = now;
   recent.set(ip, seen);
-  if (recent.size > addresses) recent.delete(recent.keys().next().value);
+  for (const [old, {last}] of recent) {
+    if (old===ip || (now-last <= keep && recent.size <= addresses && count < all)) break;
+    forget(old);
+  }
   return seen;
 }
+
+// For tests.
+export const remembered = () => ({addresses:recent.size, requests:count});
 
 // Nothing leaves this Worker's memory until touched() is called for the address.
 export async function remember(request, env, ip, now = Date.now(), send = fetch) {
@@ -26,12 +39,14 @@ export async function remember(request, env, ip, now = Date.now(), send = fetch)
   const event = eventFor(request, now);
   if (seen.touched) return observe(env, await sourceId(env, ip), [event], send);
   if (seen.events.push(event) > each) seen.events.shift();
+  else count++;
 }
 
 export async function touched(env, ip, now = Date.now(), send = fetch) {
   const seen = entry(ip, now);
   seen.touched = true;
   const events = seen.events;
+  count -= events.length;
   seen.events = [];
   if (events.length) await observe(env, await sourceId(env, ip), events, send);
 }
